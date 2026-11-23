@@ -71,6 +71,14 @@ export const App: React.FC = () => {
 
   useEffect(() => { refreshStats(); refreshNotifications(); }, []);
 
+  // Refresh data after a session is established (auth-enforced routes)
+  useEffect(() => {
+    if (user) {
+      refreshStats();
+      refreshNotifications();
+    }
+  }, [user]);
+
   useEffect(() => {
     let active = true;
     const restoreSession = async () => {
