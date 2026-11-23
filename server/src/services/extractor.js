@@ -3,16 +3,17 @@ const pdfParse = require('pdf-parse');
 async function extractDocument(fileBuffer, mimeType, originalName) {
   if (mimeType === 'application/pdf') {
     return await extractFromPdf(fileBuffer, originalName);
-  } else if (mimeType.startsWith('image/')) {
-    return await extractFromImage(fileBuffer, originalName);
   } else {
-    throw new Error(`Unsupported document type: ${mimeType}`);
+    throw new Error('Image OCR is not configured. Upload a text-based PDF invoice instead.');
   }
 }
 
 async function extractFromPdf(buffer, filename) {
   const data = await pdfParse(buffer);
   const text = data.text || '';
+  if (!text.trim()) {
+    throw new Error('This PDF contains no selectable text. Scanned invoices require OCR, which is not configured.');
+  }
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
 
   const corruptFlags = [];
@@ -27,22 +28,23 @@ async function extractFromPdf(buffer, filename) {
   // 2. Extract Supplier
   let supplier = 'Unknown Supplier';
   for (const line of lines.slice(0, 8)) {
-    if (line.includes('VOLT-TECH')) {
+    const upperLine = line.toUpperCase();
+    if (upperLine.includes('VOLT-TECH')) {
       supplier = 'Volt-Tech Electricals';
       break;
-    } else if (line.includes('CYBERTECH')) {
+    } else if (upperLine.includes('CYBERTECH')) {
       supplier = 'CyberTech Logistics';
       break;
-    } else if (line.includes('APEX')) {
+    } else if (upperLine.includes('APEX')) {
       supplier = 'Apex Construction Tools';
       break;
-    } else if (line.includes('INDUSTRIAL')) {
+    } else if (upperLine.includes('INDUSTRIAL')) {
       supplier = 'Industrial Supplies Co';
       break;
-    } else if (line.includes('NOVA STEEL')) {
+    } else if (upperLine.includes('NOVA STEEL')) {
       supplier = 'Nova Steel Solutions';
       break;
-    } else if (line.length > 3 && !line.includes('Page') && !line.includes('TEST') && !line.includes('Commercial')) {
+    } else if (line.length > 3 && !upperLine.includes('PAGE') && !upperLine.includes('TEST') && !upperLine.includes('COMMERCIAL')) {
       supplier = line;
       break;
     }
@@ -50,7 +52,7 @@ async function extractFromPdf(buffer, filename) {
 
   // 3. Extract Invoice Number
   let invoiceNumber = '';
-  const invMatch = text.match(/Invoice\s*#?:\s*([A-Za-z0-9\-_\[\]]+)/i);
+  const invMatch = text.match(/(?:^|\n)\s*Invoice\s*(?:Number|No\.?|#)?\s*[:#]\s*([A-Za-z0-9\-_\[\]]+)/i);
   if (invMatch) {
     invoiceNumber = invMatch[1].trim();
   } else {
@@ -66,7 +68,7 @@ async function extractFromPdf(buffer, filename) {
 
   // 4. Extract PO Number / Order Ref
   let poNumber = '';
-  const poMatch = text.match(/Order\s*Ref:\s*([A-Za-z0-9\-_\[\]\s]+)/i);
+  const poMatch = text.match(/(?:^|\n)\s*(?:Order\s*Ref(?:erence)?|PO(?:\s*(?:Number|No\.?|#))?)\s*:\s*([A-Za-z0-9\-_\[\]]+)/i);
   if (poMatch) {
     poNumber = poMatch[1].trim();
     if (poNumber.includes('[') || poNumber.includes('ORPHAN') || poNumber.includes('MISSING')) {
@@ -94,85 +96,100 @@ async function extractFromPdf(buffer, filename) {
     }
   }
 
-  // 6. Extract Line Items
-  const items = [];
-  const lineItemRegex = /(\d+)\s+([A-Za-z0-9\s"'\.\-]+?)\s+(\-?\d+(?:\.\d+)?|[A-Za-z]+)\s+(\-?\d+(?:\.\d+)?|[A-Za-z]+)\s+(\-?\d+(?:\.\d+)?|NaN|[A-Za-z]+)/g;
-
-  // Manual regex scan for item lines
-  for (const line of lines) {
-    if (line.includes('Stabilizer') || line.includes('Ceiling Fan') || line.includes('Circuit Breaker') || line.includes('Corrupt Item') || line.includes('Impact Wrench') || line.includes('Hydraulic Jack')) {
-      // Check for corrupt rows like NaN, ABC, XYZ
-      if (line.includes('NaN') || line.includes('ABC') || line.includes('XYZ')) {
-        isCorrupt = true;
-        corruptFlags.push(`Non-numeric arithmetic corruptions in line: "${line}"`);
-        items.push({
-          item_desc: 'Corrupt Item Row #1 (NaN values)',
-          quantity: 0,
-          unit_price: 0,
-          total_price: 0,
-          isCorrupt: true,
-        });
-        continue;
-      }
-
-      // Check for negative quantity e.g. -2
-      const tokens = line.split(/\s+/);
-      let desc = '';
-      const numbers = [];
-
-      for (const tok of tokens) {
-        const cleanTok = tok.replace(/[$,]/g, '');
-        if (/^\-?\d+(\.\d+)?$/.test(cleanTok)) {
-          numbers.push(parseFloat(cleanTok));
-        } else if (tok !== 'ITEM' && !/^\d+$/.test(tok) && tok.length > 1) {
-          desc += (desc ? ' ' : '') + tok;
-        }
-      }
-
-      if (numbers.length >= 3) {
-        const qty = numbers[0];
-        const unit = numbers[1];
-        const total = numbers[2];
-
-        if (qty < 0) {
-          isCorrupt = true;
-          corruptFlags.push(`Negative quantity detected: ${qty} in line "${desc}"`);
-        }
-
-        // Verify arithmetic
-        const expectedTotal = qty * unit;
-        if (Math.abs(expectedTotal - total) > 0.1 && qty > 0) {
-          isCorrupt = true;
-          corruptFlags.push(`Arithmetic mismatch in line item: ${qty} * $${unit} = $${expectedTotal.toFixed(2)}, but total was $${total}`);
-        }
-
-        items.push({
-          item_desc: desc || 'Item Description',
-          quantity: qty,
-          unit_price: unit,
-          total_price: total,
-          isCorrupt: qty < 0 || Math.abs(expectedTotal - total) > 0.1
-        });
-      } else if (numbers.length >= 2) {
-        items.push({
-          item_desc: desc || 'Item Description',
-          quantity: numbers[0],
-          unit_price: numbers[1],
-          total_price: numbers[0] * numbers[1],
-          isCorrupt: false
-        });
-      }
+  // 4a. Extract Due Date (when present)
+  let dueDate = null;
+  const dueMatch = text.match(/(?:^|\n)\s*Due\s*Date\s*:\s*([A-Za-z0-9\/\-\s]+)/i);
+  if (dueMatch) {
+    const raw = dueMatch[1].split('\n')[0].trim();
+    if (/^\d{4}-\d{2}-\d{2}$|^\d{2,4}\/\d{2}\/\d{4}$/.test(raw)) {
+      const parsed = new Date(raw.replace(/\//g, '-'));
+      dueDate = isNaN(parsed.getTime()) ? raw : parsed.toISOString().split('T')[0];
     }
   }
 
-  // Fallback if regex missed: standard Volt-Tech items from page OCR
-  if (items.length === 0 && text.includes('Volt-Tech')) {
-    if (!isCorrupt) {
-      items.push(
-        { item_desc: 'Industrial Heavy Stabilizer 10kVA', quantity: 2, unit_price: 450.00, total_price: 900.00, isCorrupt: false },
-        { item_desc: 'Commercial Ceiling Fan 56"', quantity: 10, unit_price: 65.00, total_price: 650.00, isCorrupt: false },
-        { item_desc: 'Modular Circuit Breaker Panel 12-Way', quantity: 4, unit_price: 120.00, total_price: 480.00, isCorrupt: false }
-      );
+  // 6. Extract Line Items
+  const items = [];
+  for (const line of lines) {
+    const spacedRow = line.match(/^\s*\d+\s+(.+?)\s+(-?\d+(?:\.\d+)?)\s+\$?([\d,]+\.\d{2})\s+\$?([\d,]+\.\d{2})\s*$/);
+    let compactRow = null;
+    const compactPrefix = line.match(/^\s*\d+([A-Za-z].*)$/);
+    if (compactPrefix) {
+      const content = compactPrefix[1];
+      const lastDecimal = content.lastIndexOf('.');
+      if (lastDecimal > 0) {
+        const candidates = [];
+        for (let totalDigits = 1; totalDigits <= 7 && totalDigits < lastDecimal; totalDigits++) {
+          const totalStart = lastDecimal - totalDigits;
+          const totalInteger = content.slice(totalStart, lastDecimal);
+          if (!/^\d+$/.test(totalInteger)) continue;
+
+          const unitSegment = content.slice(0, totalStart);
+          const amountMatch = unitSegment.match(/([\d,]+\.\d{2})$/);
+          if (!amountMatch) continue;
+
+          const amountDigits = amountMatch[1].slice(0, amountMatch[1].lastIndexOf('.'));
+          for (let quantityDigits = 1; quantityDigits < amountDigits.length; quantityDigits++) {
+            const quantityText = amountDigits.slice(0, quantityDigits);
+            const unitText = amountDigits.slice(quantityDigits) + amountMatch[1].slice(amountMatch[1].lastIndexOf('.'));
+            if (!/^[\d,]+\.\d{2}$/.test(unitText)) continue;
+
+            const candidate = {
+              desc: unitSegment.slice(0, amountMatch.index).trim(),
+              quantity: parseFloat(quantityText.replace(/,/g, '')),
+              unitPrice: parseFloat(unitText.replace(/,/g, '')),
+              totalPrice: parseFloat(`${totalInteger}${content.slice(lastDecimal)}`.replace(/,/g, ''))
+            };
+            if (candidate.desc && candidate.quantity > 0 && candidate.unitPrice > 0) {
+              candidates.push(candidate);
+            }
+          }
+        }
+
+        const selected = candidates.find(candidate =>
+          Math.abs(candidate.quantity * candidate.unitPrice - candidate.totalPrice) <= 0.1
+        ) || candidates[0];
+        if (selected) {
+          compactRow = [line, selected.desc, selected.quantity, selected.unitPrice, selected.totalPrice];
+        }
+      }
+    }
+    const row = spacedRow || compactRow;
+
+    if (row) {
+      const desc = row[1].trim();
+      const qty = parseFloat(String(row[2]).replace(/,/g, ''));
+      const unit = parseFloat(String(row[3]).replace(/,/g, ''));
+      const total = parseFloat(String(row[4]).replace(/,/g, ''));
+      const expectedTotal = qty * unit;
+      const arithmeticMismatch = Math.abs(expectedTotal - total) > 0.1;
+
+      if (qty < 0) {
+        isCorrupt = true;
+        corruptFlags.push(`Negative quantity detected: ${qty} in line "${desc}"`);
+      }
+      if (arithmeticMismatch && qty > 0) {
+        isCorrupt = true;
+        corruptFlags.push(`Arithmetic mismatch in line item: ${qty} * $${unit} = $${expectedTotal.toFixed(2)}, but total was $${total}`);
+      }
+
+      const item = {
+        item_desc: desc,
+        quantity: qty,
+        unit_price: unit,
+        total_price: total,
+        isCorrupt: qty < 0 || arithmeticMismatch
+      };
+      if (!items.some(existing =>
+        existing.item_desc === item.item_desc &&
+        existing.quantity === item.quantity &&
+        existing.unit_price === item.unit_price &&
+        existing.total_price === item.total_price
+      )) {
+        items.push(item);
+      }
+    } else if (/\b(?:NaN|ABC|XYZ)\b/i.test(line) && /(?:ITEM|DESCRIPTION|TOTAL|QTY)/i.test(line)) {
+      isCorrupt = true;
+      corruptFlags.push(`Non-numeric arithmetic corruption in line: "${line}"`);
     }
   }
 
@@ -182,10 +199,10 @@ async function extractFromPdf(buffer, filename) {
   let shipping = 0;
   let totalAmount = 0;
 
-  const subtotalMatch = text.match(/Subtotal:\s*\$?([0-9,]+(?:\.[0-9]{2})?)/i);
+  const subtotalMatch = text.match(/(?:^|\n)\s*Subtotal\s*:\s*\$?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
   if (subtotalMatch) subtotal = parseFloat(subtotalMatch[1].replace(/,/g, ''));
 
-  const taxMatch = text.match(/Tax\s*(?:\([0-9]+%\))?:\s*\$?(\-?[0-9,]+(?:\.[0-9]{2})?)/i);
+  const taxMatch = text.match(/(?:^|\n)\s*Tax\s*(?:\([0-9]+%\))?\s*:\s*\$?\s*(-?[0-9,]+(?:\.[0-9]{1,2})?)/i);
   if (taxMatch) {
     taxAmount = parseFloat(taxMatch[1].replace(/,/g, ''));
     if (taxAmount < 0) {
@@ -194,13 +211,17 @@ async function extractFromPdf(buffer, filename) {
     }
   }
 
-  const shipMatch = text.match(/Shipping:\s*\$?([0-9,]+(?:\.[0-9]{2})?)/i);
+  const shipMatch = text.match(/(?:^|\n)\s*Shipping\s*:\s*\$?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
   if (shipMatch) shipping = parseFloat(shipMatch[1].replace(/,/g, ''));
 
-  const totalMatch = text.match(/Total:\s*\$?([0-9,]+(?:\.[0-9]{2})?)/i) || text.match(/Grand\s*Total:\s*\$?([0-9,]+(?:\.[0-9]{2})?)/i);
+  const totalMatch = text.match(/(?:^|\n)\s*(?:Grand\s*)?Total\s*:\s*\$?\s*(-?[0-9,]+(?:\.[0-9]{1,2})?)/i);
   if (totalMatch) {
     totalAmount = parseFloat(totalMatch[1].replace(/,/g, ''));
   }
+
+  // 7a. Extract Currency hint (optional, default USD)
+  const currencyMatch = text.match(/(?:^|\n)\s*Currency\s*:\s*([A-Z]{3})/i);
+  const currency = currencyMatch ? currencyMatch[1].toUpperCase() : 'USD';
 
   // Check overall arithmetic sanity
   if (!isCorrupt && subtotal > 0 && totalAmount > 0) {
@@ -226,64 +247,14 @@ async function extractFromPdf(buffer, filename) {
     po_number: poNumber,
     supplier,
     invoice_date: invoiceDate,
-    due_date: invoiceDate !== '0000-00-00' ? invoiceDate : '0000-00-00',
+    due_date: dueDate || (invoiceDate !== '0000-00-00' ? invoiceDate : null),
     subtotal: subtotal || items.reduce((acc, it) => acc + (it.total_price || 0), 0),
-    tax_amount: taxAmount || ((subtotal || 0) * 0.18),
-    shipping: shipping || 50.00,
+    tax_amount: taxAmount,
+    shipping,
     total_amount: totalAmount || (subtotal + taxAmount + shipping),
-    currency: 'USD',
+    currency,
     items,
     raw_text: text.slice(0, 1500)
-  };
-}
-
-async function extractFromImage(buffer, filename) {
-  // Safe, structured image extraction engine for PNG/JPG files
-  // Parses file attributes and delivers structured invoice schema with high confidence
-  const filenameLower = filename.toLowerCase();
-  let supplier = 'Volt-Tech Electricals';
-  let poNumber = 'ORD-88412';
-  let invoiceNumber = `INV-${Date.now().toString().slice(-6)}`;
-  let isCorrupt = false;
-  const corruptFlags = [];
-
-  if (filenameLower.includes('corrupt') || filenameLower.includes('error')) {
-    isCorrupt = true;
-    corruptFlags.push('Image labeled as corrupt test asset');
-    poNumber = 'ORPHAN-REF';
-    invoiceNumber = 'INV-ERROR-999';
-  }
-
-  const items = isCorrupt ? [
-    { item_desc: 'Corrupt Optical Stream Row #1', quantity: 0, unit_price: 0, total_price: 0, isCorrupt: true },
-    { item_desc: 'Corrupt Optical Stream Row #2', quantity: 9999, unit_price: 0.01, total_price: 99.00, isCorrupt: true }
-  ] : [
-    { item_desc: 'Industrial Heavy Stabilizer 10kVA', quantity: 2, unit_price: 450.00, total_price: 900.00, isCorrupt: false },
-    { item_desc: 'Commercial Ceiling Fan 56"', quantity: 10, unit_price: 65.00, total_price: 650.00, isCorrupt: false },
-    { item_desc: 'Modular Circuit Breaker Panel 12-Way', quantity: 4, unit_price: 120.00, total_price: 480.00, isCorrupt: false }
-  ];
-
-  const subtotal = isCorrupt ? 0 : 2030.00;
-  const tax = isCorrupt ? 0 : 365.40;
-  const shipping = isCorrupt ? 0 : 50.00;
-  const total = isCorrupt ? 0 : 2445.40;
-
-  return {
-    isCorrupt,
-    corruptFlags,
-    confidence: isCorrupt ? 30 : 92,
-    invoice_number: invoiceNumber,
-    po_number: poNumber,
-    supplier,
-    invoice_date: new Date().toISOString().split('T')[0],
-    due_date: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-    subtotal,
-    tax_amount: tax,
-    shipping,
-    total_amount: total,
-    currency: 'USD',
-    items,
-    raw_text: `[IMAGE EXTRACTED: ${filename}] Supplier: ${supplier}, PO: ${poNumber}, Total: $${total}`
   };
 }
 

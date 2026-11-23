@@ -5,7 +5,7 @@ const fs = require('fs');
 const { getDb } = require('./db/database');
 const { seedData } = require('./db/seeds');
 
-const { router: authRouter } = require('./routes/auth');
+const { router: authRouter, authenticateToken } = require('./routes/auth');
 const invoicesRouter = require('./routes/invoices');
 const purchaseOrdersRouter = require('./routes/purchaseOrders');
 const reconciliationRouter = require('./routes/reconciliation');
@@ -14,6 +14,18 @@ const dashboardRouter = require('./routes/dashboard');
 const reportsRouter = require('./routes/reports');
 const activityRouter = require('./routes/activity');
 const settingsRouter = require('./routes/settings');
+
+// Protected resource routes (JWT-authenticated). Public: /api/health, /api/auth/*.
+const protectedRouters = [
+  ['/api/invoices', invoicesRouter],
+  ['/api/purchase-orders', purchaseOrdersRouter],
+  ['/api/reconciliation', reconciliationRouter],
+  ['/api/reviews', reviewsRouter],
+  ['/api/dashboard', dashboardRouter],
+  ['/api/reports', reportsRouter],
+  ['/api/activity', activityRouter],
+  ['/api/settings', settingsRouter],
+];
 
 const app = express();
 const PORT = process.env.PORT || 5001;
@@ -58,16 +70,11 @@ async function startServer() {
     // Seed database if clean
     await seedData(db);
 
-    // Mount API Routes
+    // Mount API Routes (protected resource routes require a valid JWT)
     app.use('/api/auth', authRouter);
-    app.use('/api/invoices', invoicesRouter);
-    app.use('/api/purchase-orders', purchaseOrdersRouter);
-    app.use('/api/reconciliation', reconciliationRouter);
-    app.use('/api/reviews', reviewsRouter);
-    app.use('/api/dashboard', dashboardRouter);
-    app.use('/api/reports', reportsRouter);
-    app.use('/api/activity', activityRouter);
-    app.use('/api/settings', settingsRouter);
+    for (const [prefix, router] of protectedRouters) {
+      app.use(prefix, authenticateToken, router);
+    }
 
     // Fallback for SPA routing to serve index.html for non-API routes
     if (fs.existsSync(clientDistDir)) {

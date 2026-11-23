@@ -16,6 +16,8 @@ import {
 import { PurchaseOrder } from '../types';
 import { api } from '../services/api';
 import { Modal } from '../components/Modal';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import { EmptyState } from '../components/ui/EmptyState';
 
 interface PurchaseOrdersViewProps {
   onAddToast: (toast: any) => void;
@@ -202,8 +204,14 @@ export const PurchaseOrdersView: React.FC<PurchaseOrdersViewProps> = ({
                 ))
               ) : orders.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
-                    No purchase orders found matching query.
+                  <td colSpan={8} className="py-8">
+                    <EmptyState
+                      icon={ShoppingBag}
+                      title="No Purchase Orders"
+                      description="No purchase orders found matching your search. Use the Excel/CSV import wizard to bulk-load contracts."
+                      action={{ label: 'Import Excel / CSV', onClick: () => setImportModalOpen(true) }}
+                      compact
+                    />
                   </td>
                 </tr>
               ) : (

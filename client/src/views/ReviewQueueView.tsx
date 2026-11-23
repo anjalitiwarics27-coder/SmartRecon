@@ -76,7 +76,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
         invoiceId: selectedItem.invoice_id,
         reconciliationId: selectedItem.reconciliation_id,
         action: decisionAction,
-        reviewerName: user?.name || 'Alex Morgan',
+        reviewerName: user?.name || 'Swapnil',
         reason: decisionReason,
         notes: decisionNotes,
       });

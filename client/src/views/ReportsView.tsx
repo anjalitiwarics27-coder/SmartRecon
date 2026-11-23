@@ -11,6 +11,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { api } from '../services/api';
+import { EmptyState } from '../components/ui/EmptyState';
 
 interface ReportsViewProps {
   onAddToast: (toast: any) => void;
@@ -19,6 +20,8 @@ interface ReportsViewProps {
 export const ReportsView: React.FC<ReportsViewProps> = ({ onAddToast }) => {
   const [report, setReport] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  // Token needed for authenticated export downloads (backend enforces JWT)
+  const exportToken = localStorage.getItem('smart_recon_token') || '';
 
   const fetchReport = async () => {
     setLoading(true);
@@ -68,7 +71,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ onAddToast }) => {
             <span>Print View</span>
           </button>
           <a
-            href="/api/reports/export/csv"
+            href={`/api/reports/export/csv?token=${encodeURIComponent(exportToken)}`}
             download="smart_recon_report.csv"
             className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-indigo-400 border border-slate-700 flex items-center gap-1.5 transition-colors"
           >
@@ -141,8 +144,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ onAddToast }) => {
                 ))
               ) : report.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
-                    No report records available.
+                  <td colSpan={8} className="py-8">
+                    <EmptyState icon={BarChart3} title="No Report Records" description="No reconciliation audit records available to export or print yet." compact />
                   </td>
                 </tr>
               ) : (

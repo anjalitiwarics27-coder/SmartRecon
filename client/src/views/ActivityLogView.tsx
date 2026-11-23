@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { History, Search, Filter, ShieldCheck, RefreshCw, UserCheck, Clock } from 'lucide-react';
 import { ActivityLog } from '../types';
 import { api } from '../services/api';
+import { EmptyState } from '../components/ui/EmptyState';
 
 interface ActivityLogViewProps {
   onAddToast: (toast: any) => void;
@@ -108,8 +109,8 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ onAddToast }) 
                 ))
               ) : logs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-500">
-                    No log events recorded under this filter.
+                  <td colSpan={6} className="py-8">
+                    <EmptyState icon={History} title="No Audit Events" description="No activity records match the selected filter. The audit log begins with your first signed-in session." compact />
                   </td>
                 </tr>
               ) : (

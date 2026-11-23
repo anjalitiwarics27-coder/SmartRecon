@@ -63,12 +63,12 @@ export const UploadView: React.FC<UploadViewProps> = ({
   };
 
   const processFile = async (file: File) => {
-    const validTypes = ['application/pdf', 'image/png', 'image/jpeg', 'image/jpg'];
+    const validTypes = ['application/pdf'];
     if (!validTypes.includes(file.type)) {
       onAddToast({
         type: 'error',
         title: 'Unsupported File Format',
-        message: 'Only PDF, PNG, and JPG invoices are accepted.'
+        message: 'Upload a text-based PDF invoice. Images and scanned PDFs need OCR, which is not configured.'
       });
       return;
     }
@@ -188,7 +188,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
           Invoice Ingestion & Extraction Engine
         </h1>
         <p className="text-xs sm:text-sm text-slate-400 mt-1">
-          Upload supplier tax invoices in PDF, PNG, or JPG formats. Extracts header data, detects corrupt structures, and auto-matches against Purchase Orders.
+          Upload text-based PDF invoices to extract header data, detect corrupt structures, and match against Purchase Orders.
         </p>
       </div>
 
@@ -244,7 +244,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg"
+          accept=".pdf"
           onChange={handleFileChange}
           className="hidden"
         />
@@ -257,7 +257,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
           Drag and drop supplier invoice files here
         </h3>
         <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-          Supports native PDF invoices, scanned PNG, and JPG images up to 15MB.
+          Supports text-based PDF invoices up to 15MB. Scanned PDFs and images require OCR, which is not configured.
         </p>
 
         <div className="mt-6">

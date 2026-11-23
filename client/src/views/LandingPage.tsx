@@ -50,7 +50,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     },
     {
       q: 'What file formats can be uploaded for invoice extraction?',
-      a: 'The system natively accepts PDF, PNG, and JPG invoices. It extracts structured text, item descriptions, rates, dates, tax amounts, and totals, detecting corrupt formats, negative amounts, and arithmetic flaws.'
+      a: 'The system extracts structured text, item descriptions, rates, dates, tax amounts, and totals from text-based PDF invoices. Scanned PDFs and image files require OCR, which is not configured.'
     },
     {
       q: 'Can purchase orders be imported from our existing spreadsheets?',
@@ -223,7 +223,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {
                 icon: UploadCloud,
                 title: 'Multi-Format Extraction',
-                desc: 'Accepts PDF, PNG, and JPG invoices. Extracts invoice number, PO reference, line items, and taxes with confidence scoring.'
+                desc: 'Extracts invoice number, PO reference, line items, and taxes from text-based PDFs with confidence scoring.'
               },
               {
                 icon: GitCompare,
@@ -292,7 +292,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {
                 step: '01',
                 title: 'Upload Documents',
-                desc: 'Drop PDF, PNG, or JPG invoices and import PO registries via Excel/CSV spreadsheets.'
+                desc: 'Upload text-based PDF invoices and import PO registries via Excel/CSV spreadsheets.'
               },
               {
                 step: '02',

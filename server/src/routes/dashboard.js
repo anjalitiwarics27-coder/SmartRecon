@@ -61,23 +61,39 @@ router.get('/stats', (req, res) => {
       color: statusColors[s.status] || '#64748B'
     }));
 
-    // 3. Monthly Trends (Dynamic volume analysis)
-    const monthlyTrends = [
-      { month: 'Jun 2026', volume: 14200, matched: 12500, discrepancies: 1700, invoices: 8 },
-      { month: 'Jul 2026', volume: 18900, matched: 16800, discrepancies: 2100, invoices: 12 },
-      { month: 'Aug 2026', volume: 22400, matched: 20100, discrepancies: 2300, invoices: 15 },
-      { month: 'Sep 2026', volume: 29500, matched: 25400, discrepancies: 4100, invoices: 18 },
-      { month: 'Oct 2026', volume: 38200, matched: 32600, discrepancies: 5600, invoices: 24 }
-    ];
+    // 3. Monthly Trends — computed from real invoice + reconciliation data
+    const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const monthlyTrends = queryAll(db, `
+      SELECT
+        substr(i.created_at, 1, 7) as month_key,
+        COUNT(i.id) as invoices,
+        COALESCE(SUM(i.total_amount), 0) as volume,
+        COALESCE(SUM(CASE WHEN r.status = 'MATCHED' THEN 1 ELSE 0 END), 0) as matched,
+        COALESCE(SUM(CASE WHEN (r.discrepancy_amount || 0) > 0 THEN (r.discrepancy_amount || 0) ELSE 0 END), 0) as discrepancies
+      FROM invoices i
+      LEFT JOIN reconciliations r ON i.id = r.invoice_id
+      WHERE i.created_at IS NOT NULL AND i.created_at <> ''
+      GROUP BY month_key
+      ORDER BY month_key
+    `).map(r => {
+      const [y, mm] = String(r.month_key || '').split('-');
+      const month = `${MONTH_NAMES[(parseInt(mm, 10) - 1 + 12) % 12] || ''} ${y || ''}`.trim();
+      return { month, volume: r.volume, matched: r.matched, discrepancies: r.discrepancies, invoices: r.invoices };
+    });
 
-    // 4. Discrepancy Breakdown by category
-    const categoryDiscrepancies = [
-      { category: 'Unit Price Variance', count: 8, severity: 'Critical', color: '#EF4444' },
-      { category: 'Quantity Overbilling', count: 5, severity: 'High', color: '#F97316' },
-      { category: 'Freight / Shipping Tol', count: 11, severity: 'Low', color: '#F59E0B' },
-      { category: 'Tax Rate Discrepancy', count: 4, severity: 'Medium', color: '#8B5CF6' },
-      { category: 'Corrupt / Format Error', count: 2, severity: 'Critical', color: '#EC4899' }
-    ];
+    // 4. Discrepancy Breakdown by category — computed from real discrepancy rows
+    const severityColor = (severity) => ({
+      CRITICAL: '#EF4444', HIGH: '#F97316', MEDIUM: '#8B5CF6', LOW: '#F59E0B',
+    }[(severity || '').toUpperCase()] || '#64748B');
+    const categoryDiscrepancies = queryAll(db, `
+      SELECT d.field_name as category,
+             COUNT(*) as count,
+             MAX(d.severity) as severity
+      FROM discrepancies d
+      GROUP BY d.field_name
+      ORDER BY count DESC, category
+      LIMIT 8
+    `).map(r => ({ category: r.category, count: r.count, severity: r.severity, color: severityColor(r.severity) }));
 
     // 5. Recent Activity Events
     const recentActivity = queryAll(db, `

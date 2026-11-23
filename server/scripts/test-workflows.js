@@ -5,6 +5,7 @@ const { seedData } = require('../src/db/seeds');
 const { extractDocument } = require('../src/services/extractor');
 const { runReconciliation } = require('../src/services/reconciliation');
 const { parseSpreadsheet } = require('../src/services/excelParser');
+const { v4: uuidv4 } = require('uuid');
 
 async function runTestSuite() {
   console.log('\n=============================================================');
@@ -42,8 +43,49 @@ async function runTestSuite() {
   assert(validExtracted.invoice_number === 'INV-2026-9910' || validExtracted.invoice_number.includes('9910'), 'Extraction: Valid document invoice # INV-2026-9910', validExtracted.invoice_number);
   assert(validExtracted.po_number === 'ORD-88412' || validExtracted.po_number.includes('88412'), 'Extraction: Valid document PO Ref ORD-88412', validExtracted.po_number);
   assert(validExtracted.items.length === 3, 'Extraction: Valid document extracted 3 line items', `Found ${validExtracted.items.length}`);
+  assert(validExtracted.items.every(item => !item.isCorrupt), 'Extraction: Compact PDF table rows parse without false arithmetic errors');
+  assert(validExtracted.total_amount === 2445.40, 'Extraction: Grand total is not confused with subtotal', `${validExtracted.total_amount}`);
   assert(!validExtracted.isCorrupt, 'Extraction: Valid document is NOT marked corrupt');
   assert(validExtracted.confidence >= 80, 'Extraction: High confidence score (>=80%)', `${validExtracted.confidence}%`);
+
+  const uploadedInvoiceId = uuidv4();
+  runSql(db, `
+    INSERT INTO invoices (
+      id, invoice_number, po_number, supplier, invoice_date, due_date,
+      subtotal, tax_amount, shipping, total_amount, currency, status,
+      extracted_raw, file_type, review_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    uploadedInvoiceId, validExtracted.invoice_number, validExtracted.po_number,
+    validExtracted.supplier, validExtracted.invoice_date, validExtracted.due_date,
+    validExtracted.subtotal, validExtracted.tax_amount, validExtracted.shipping,
+    validExtracted.total_amount, validExtracted.currency, 'Uploaded',
+    JSON.stringify(validExtracted), 'application/pdf', 'Pending Review'
+  ]);
+  for (const item of validExtracted.items) {
+    runSql(db, `
+      INSERT INTO invoice_items (id, invoice_id, item_desc, quantity, unit_price, total_price)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `, [uuidv4(), uploadedInvoiceId, item.item_desc, item.quantity, item.unit_price, item.total_price]);
+  }
+  try {
+    const uploadedReconciliation = runReconciliation(db, uploadedInvoiceId, 'Test Suite', 'Automated');
+    assert(uploadedReconciliation.status === 'MATCHED', 'Upload pipeline: Valid extracted invoice reconciles against its PO', uploadedReconciliation.status);
+  } finally {
+    runSql(db, 'DELETE FROM activity_logs WHERE entity_id = ?', [uploadedInvoiceId]);
+    runSql(db, 'DELETE FROM discrepancies WHERE reconciliation_id IN (SELECT id FROM reconciliations WHERE invoice_id = ?)', [uploadedInvoiceId]);
+    runSql(db, 'DELETE FROM reconciliations WHERE invoice_id = ?', [uploadedInvoiceId]);
+    runSql(db, 'DELETE FROM invoice_items WHERE invoice_id = ?', [uploadedInvoiceId]);
+    runSql(db, 'DELETE FROM invoices WHERE id = ?', [uploadedInvoiceId]);
+  }
+
+  let imageOcrRejected = false;
+  try {
+    await extractDocument(Buffer.from('not image data'), 'image/png', 'invoice.png');
+  } catch (error) {
+    imageOcrRejected = error.message.includes('OCR is not configured');
+  }
+  assert(imageOcrRejected, 'Extraction: Unsupported image OCR is reported instead of fabricated invoice data');
 
   // 3. PDF Extraction: Corrupt QA Test Document
   const corruptPdfPath = path.join(__dirname, '../../sample-data/VoltTech_Corrupt_QA_Test.pdf');
@@ -96,10 +138,10 @@ async function runTestSuite() {
   runSql(db, `
     INSERT INTO reviews (id, invoice_id, reconciliation_id, reviewer_name, action, reason, notes)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `, ['rev-test-1', qtyMismatchInv.id, qtyRec.reconciliationId, 'Alex Morgan', 'APPROVE', 'Manager authorized rush fee', 'Approved for payment']);
+  `, [uuidv4(), qtyMismatchInv.id, qtyRec.reconciliationId, 'Swapnil', 'APPROVE', 'Manager authorized rush fee', 'Approved for payment']);
   runSql(db, `UPDATE invoices SET status = 'Reconciled', review_status = 'Approved by Reviewer' WHERE id = ?`, [qtyMismatchInv.id]);
   runSql(db, `INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, details) VALUES (?, ?, ?, ?, ?, ?)`, [
-    'log-test-1', 'Alex Morgan', 'Admin', 'REVIEW_APPROVE', 'INVOICE', 'Approved invoice INV-2026-7450'
+    uuidv4(), 'Swapnil', 'Admin', 'REVIEW_APPROVE', 'INVOICE', 'Approved invoice INV-2026-7450'
   ]);
 
   const updatedInv = queryOne(db, 'SELECT review_status FROM invoices WHERE id = ?', [qtyMismatchInv.id]);

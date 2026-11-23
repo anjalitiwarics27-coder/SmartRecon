@@ -3,6 +3,10 @@ const { v4: uuidv4 } = require('uuid');
 const { runSql, queryOne } = require('./database');
 
 async function seedData(db) {
+  runSql(db, 'UPDATE users SET name = ? WHERE email = ?', ['Swapnil', 'admin@smartrecon.io']);
+  runSql(db, 'UPDATE users SET name = ? WHERE email = ?', ['Sujal Keshri', 'reviewer@smartrecon.io']);
+  runSql(db, 'UPDATE users SET name = ? WHERE email = ?', ['Arjun', 'auditor@smartrecon.io']);
+
   // Check if already seeded
   const existingUser = queryOne(db, 'SELECT id FROM users LIMIT 1');
   if (existingUser) {
@@ -19,13 +23,13 @@ async function seedData(db) {
   const auditorId = uuidv4();
 
   runSql(db, `INSERT INTO users (id, name, email, password_hash, role, organization) VALUES (?, ?, ?, ?, ?, ?)`, [
-    adminId, 'Alex Morgan', 'admin@smartrecon.io', passwordHash, 'Admin', 'Volt Enterprise Finance'
+    adminId, 'Swapnil', 'admin@smartrecon.io', passwordHash, 'Admin', 'Volt Enterprise Finance'
   ]);
   runSql(db, `INSERT INTO users (id, name, email, password_hash, role, organization) VALUES (?, ?, ?, ?, ?, ?)`, [
-    reviewerId, 'Sarah Jenkins', 'reviewer@smartrecon.io', passwordHash, 'Finance Reviewer', 'Volt Enterprise Finance'
+    reviewerId, 'Sujal Keshri', 'reviewer@smartrecon.io', passwordHash, 'Finance Reviewer', 'Volt Enterprise Finance'
   ]);
   runSql(db, `INSERT INTO users (id, name, email, password_hash, role, organization) VALUES (?, ?, ?, ?, ?, ?)`, [
-    auditorId, 'David Chen', 'auditor@smartrecon.io', passwordHash, 'Auditor', 'Volt Enterprise Audit'
+    auditorId, 'Arjun', 'auditor@smartrecon.io', passwordHash, 'Auditor', 'Volt Enterprise Audit'
   ]);
 
   // 2. Settings

@@ -77,7 +77,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ onAddToast }) => {
           </div>
           <h3 className="text-sm font-bold text-white">Upload Invoices</h3>
           <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-            Drop PDF, PNG, or JPG invoices. The extraction engine automatically detects lines, totals, and anomalies with confidence scoring.
+            Drop text-based PDF invoices. Scanned PDFs and image files require OCR, which is not configured.
           </p>
         </div>
 

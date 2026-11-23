@@ -7,10 +7,11 @@ const { queryOne, runSql } = require('../db/database');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'smart-recon-enterprise-secret-key-2026';
 
-// Middleware to authenticate JWT
+// Middleware to authenticate JWT (accepts Authorization header or ?token= query for downloads)
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  const headerToken = authHeader && authHeader.split(' ')[1];
+  const token = headerToken || req.query?.token || req.body?.token;
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication token required' });

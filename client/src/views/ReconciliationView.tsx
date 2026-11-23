@@ -16,6 +16,8 @@ import {
 import { Reconciliation } from '../types';
 import { api } from '../services/api';
 import { Modal } from '../components/Modal';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import { EmptyState } from '../components/ui/EmptyState';
 
 interface ReconciliationViewProps {
   onAddToast: (toast: any) => void;
@@ -141,8 +143,13 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 ))
               ) : reconciliations.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
-                    No reconciliation runs found for this filter.
+                  <td colSpan={9} className="py-8">
+                    <EmptyState
+                      icon={GitCompare}
+                      title="No Reconciliations"
+                      description="No reconciliation runs found matching the current filter. Trigger 'Run Auto-Reconcile All' to start matching."
+                      compact
+                    />
                   </td>
                 </tr>
               ) : (
@@ -168,19 +175,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                       </span>
                     </td>
                     <td className="py-3 px-4 text-center">
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
-                          rec.status === 'MATCHED'
-                            ? 'badge-matched'
-                            : rec.status === 'PARTIAL_MATCH'
-                            ? 'badge-partial'
-                            : rec.status === 'CORRUPT'
-                            ? 'badge-corrupt'
-                            : 'badge-mismatch'
-                        }`}
-                      >
-                        {rec.status.replace('_', ' ')}
-                      </span>
+                      <StatusBadge status={rec.status} icon />
                     </td>
                     <td className="py-3 px-4 text-right">
                       <button

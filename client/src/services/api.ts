@@ -162,7 +162,7 @@ export const api = {
   },
 
   // Reconciliation
-  async runReconciliation(invoiceId: string, actorName = 'Alex Morgan', actorRole = 'Reviewer') {
+  async runReconciliation(invoiceId: string, actorName = 'Swapnil', actorRole = 'Reviewer') {
     const res = await fetch(`${API_BASE}/reconciliation/run`, {
       method: 'POST',
       headers: getHeaders(),

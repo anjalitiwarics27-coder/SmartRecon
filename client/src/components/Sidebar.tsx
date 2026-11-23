@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   UploadCloud,
@@ -40,6 +40,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleCollapse,
   onViewLanding,
 }) => {
+  const navRef = useRef<HTMLElement>(null);
+  const [focusIdx, setFocusIdx] = useState<number | null>(null);
+
+  const handleNavKeyDown = (e: React.KeyboardEvent) => {
+    const len = navItems.length;
+    if (!len) return;
+    const max = len - 1;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setFocusIdx((i) => (i == null ? 0 : i >= max ? max : i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setFocusIdx((i) => (i == null ? max : i <= 0 ? 0 : i - 1));
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const idx = focusIdx ?? navItems.findIndex((n) => n.id === currentView);
+      if (idx >= 0) onNavigate(navItems[idx].id);
+    }
+  };
+
+  useEffect(() => {
+    const btns = Array.from(navRef.current?.querySelectorAll<HTMLElement>('button[data-nav-item]') || []);
+    const idx = focusIdx;
+    if (idx != null && btns[idx]) btns[idx].focus({ preventScroll: true });
+  }, [focusIdx]);
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'upload', label: 'Invoice Upload', icon: UploadCloud },
@@ -99,14 +125,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* Navigation Links */}
-        <nav className="p-3 space-y-1 overflow-y-auto max-h-[calc(100vh-180px)]">
+        <nav ref={navRef} onKeyDown={handleNavKeyDown} className="p-3 space-y-1 overflow-y-auto max-h-[calc(100vh-180px)]" aria-label="Main navigation">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = currentView === item.id;
             return (
               <button
                 key={item.id}
+                data-nav-item
                 onClick={() => onNavigate(item.id)}
+                onFocus={() => setFocusIdx(navItems.findIndex((n) => n.id === item.id))}
+                aria-current={isActive ? 'page' : undefined}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all group ${
                   isActive
                     ? 'bg-gradient-to-r from-indigo-600/90 to-purple-600/80 text-white shadow-lg shadow-indigo-600/20'

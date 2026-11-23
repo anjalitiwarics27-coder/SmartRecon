@@ -191,10 +191,27 @@ function runSql(db, sql, params = []) {
   saveDb(db);
 }
 
+/**
+ * Synchronous SQLite transaction: BEGIN → fn() → COMMIT on success,
+ * ROLLBACK on error. Provides ACID semantics for multi-statement writes.
+ */
+function transaction(db, fn) {
+  db.run('BEGIN');
+  try {
+    const result = fn();
+    db.run('COMMIT');
+    return result;
+  } catch (err) {
+    try { db.run('ROLLBACK'); } catch (rbErr) { console.error('Rollback failed:', rbErr); }
+    throw err;
+  }
+}
+
 module.exports = {
   getDb,
   saveDb,
   queryAll,
   queryOne,
   runSql,
+  transaction,
 };

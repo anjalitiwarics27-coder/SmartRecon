@@ -15,6 +15,8 @@ import {
 import { Invoice } from '../types';
 import { api } from '../services/api';
 import { Modal } from '../components/Modal';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import { EmptyState } from '../components/ui/EmptyState';
 
 interface InvoicesViewProps {
   onAddToast: (toast: any) => void;
@@ -139,8 +141,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 ))
               ) : invoices.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
-                    No invoice records found.
+                  <td colSpan={8} className="py-8">
+                    <EmptyState icon={FileText} title="No Invoices" description="No invoice records found in this filter. Upload your first invoice to begin." action={{ label: 'Upload Invoice', onClick: () => onNavigate('upload') }} />
                   </td>
                 </tr>
               ) : (
@@ -154,19 +156,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       ${(inv.total_amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </td>
                     <td className="py-3 px-4 text-center">
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
-                          inv.recon_status === 'MATCHED'
-                            ? 'badge-matched'
-                            : inv.recon_status === 'PARTIAL_MATCH'
-                            ? 'badge-partial'
-                            : inv.recon_status === 'CORRUPT'
-                            ? 'badge-corrupt'
-                            : 'badge-mismatch'
-                        }`}
-                      >
-                        {inv.recon_status || inv.status}
-                      </span>
+                      <StatusBadge status={inv.recon_status || inv.status} icon />
                     </td>
                     <td className="py-3 px-4 text-slate-300 font-medium">
                       {inv.review_status || 'Pending'}

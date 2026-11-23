@@ -64,7 +64,7 @@ router.get('/', (req, res) => {
 router.post('/decision', (req, res) => {
   try {
     const db = req.app.locals.db;
-    const { invoiceId, reconciliationId, action, reviewerName = 'Alex Morgan', reason, notes } = req.body;
+    const { invoiceId, reconciliationId, action, reviewerName = 'Swapnil', reason, notes } = req.body;
 
     if (!invoiceId || !action) {
       return res.status(400).json({ error: 'invoiceId and action are required' });

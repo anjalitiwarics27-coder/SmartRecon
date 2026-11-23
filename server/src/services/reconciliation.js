@@ -105,7 +105,10 @@ function runReconciliation(db, invoiceId, actorName = 'System Engine', actorRole
     for (const pItem of poItems) {
       const invDesc = invItem.item_desc.toLowerCase();
       const poDesc = pItem.item_desc.toLowerCase();
-      if (invDesc.includes(poDesc) || poDesc.includes(invDesc) || (invDesc.slice(0, 12) === poDesc.slice(0, 12))) {
+      const matches = strictItems
+        ? invDesc === poDesc
+        : (invDesc.includes(poDesc) || poDesc.includes(invDesc) || invDesc.slice(0, 12) === poDesc.slice(0, 12));
+      if (matches) {
         matchedPoItem = pItem;
         break;
       }
