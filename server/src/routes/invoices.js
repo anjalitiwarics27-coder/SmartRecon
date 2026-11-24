@@ -27,11 +27,11 @@ const upload = multer({
   storage,
   limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
   fileFilter: (req, file, cb) => {
-    const allowed = ['application/pdf', 'image/png', 'image/jpeg', 'image/jpg'];
+    const allowed = ['application/pdf'];
     if (allowed.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Invalid file format. Only PDF, PNG, and JPG files are supported.'));
+      cb(new Error('Invalid file format. Only text-based PDF files are supported.'));
     }
   }
 });

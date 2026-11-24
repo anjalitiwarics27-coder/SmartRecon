@@ -41,7 +41,17 @@ router.get('/', (req, res) => {
       params.push(`%${supplier}%`);
     }
 
-    sql += ' GROUP BY i.id ORDER BY max_severity_level DESC, i.created_at DESC';
+    sql += ' GROUP BY i.id';
+
+    // Severity filter: CRITICAL(4) > HIGH(3) > MEDIUM(2) > LOW(1)
+    const severityLevels = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
+    const severityLevel = severityLevels[String(severity || '').toUpperCase()];
+    if (severityLevel) {
+      sql += ` HAVING MAX(CASE WHEN d.severity = 'CRITICAL' THEN 4 WHEN d.severity = 'HIGH' THEN 3 WHEN d.severity = 'MEDIUM' THEN 2 ELSE 1 END) >= ?`;
+      params.push(severityLevel);
+    }
+
+    sql += ' ORDER BY max_severity_level DESC, i.created_at DESC';
 
     const queueItems = queryAll(db, sql, params);
 
