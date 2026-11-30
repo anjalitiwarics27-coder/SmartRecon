@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { api } from '../services/api';
 import {
   ShieldCheck,
   FileCheck,
@@ -35,12 +36,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 }) => {
   const [activeFaq, setActiveFaq] = useState<number | null>(null);
   const [contactSubmitted, setContactSubmitted] = useState(false);
+  const [contactSubmitting, setContactSubmitting] = useState(false);
+  const [contactError, setContactError] = useState('');
   const [contactForm, setContactForm] = useState({ name: '', email: '', subject: '', message: '' });
 
-  const handleContactSubmit = (e: React.FormEvent) => {
+  const handleContactSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!contactForm.name || !contactForm.email || !contactForm.message) return;
-    setContactSubmitted(true);
+    setContactSubmitting(true);
+    setContactError('');
+    try {
+      await api.submitContact(contactForm);
+      setContactSubmitted(true);
+      setContactForm({ name: '', email: '', subject: '', message: '' });
+    } catch (err: any) {
+      setContactError(err.message || 'Could not send your inquiry.');
+    } finally {
+      setContactSubmitting(false);
+    }
   };
 
   const faqs = [
@@ -404,8 +417,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             {contactSubmitted ? (
               <div className="mt-8 p-6 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-center">
                 <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
-                <h4 className="text-sm font-bold text-white">Message Dispatched Successfully</h4>
-                <p className="text-xs text-slate-300 mt-1">Our accounts payable technical specialist will respond within 24 hours.</p>
+                <h4 className="text-sm font-bold text-white">Message Received</h4>
+                <p className="text-xs text-slate-300 mt-1">Your inquiry has been saved for the accounts payable team.</p>
                 <button
                   onClick={() => setContactSubmitted(false)}
                   className="mt-4 px-4 py-1.5 text-xs font-bold text-emerald-400 hover:underline"
@@ -459,12 +472,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   />
                 </div>
 
+                {contactError && <p role="alert" className="rounded-lg bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300">{contactError}</p>}
                 <button
                   type="submit"
-                  className="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md shadow-indigo-600/25 hover:from-indigo-500 hover:to-purple-500 transition-all flex items-center justify-center gap-2"
+                  disabled={contactSubmitting}
+                  className="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md shadow-indigo-600/25 hover:from-indigo-500 hover:to-purple-500 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Submit Inquiry</span>
+                  <span>{contactSubmitting ? 'Sending…' : 'Submit Inquiry'}</span>
                 </button>
               </form>
             )}

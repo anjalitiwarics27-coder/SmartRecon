@@ -26,12 +26,15 @@ async function getDb() {
 
 function saveDb(db = dbInstance) {
   if (!db) return;
+  const temporaryPath = `${dbFilePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    const data = db.export();
-    const buffer = Buffer.from(data);
-    fs.writeFileSync(dbFilePath, buffer);
+    const buffer = Buffer.from(db.export());
+    fs.writeFileSync(temporaryPath, buffer);
+    fs.renameSync(temporaryPath, dbFilePath);
   } catch (err) {
+    try { if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath); } catch { /* retain original error */ }
     console.error('Error saving SQLite database to disk:', err);
+    throw err;
   }
 }
 
@@ -45,6 +48,26 @@ function initSchema(db) {
       role TEXT NOT NULL DEFAULT 'Finance Reviewer',
       organization TEXT DEFAULT 'Volt Enterprise Ltd',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS contact_messages (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      subject TEXT,
+      message TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      read_at DATETIME
+    );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at DATETIME NOT NULL,
+      used_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS purchase_orders (
@@ -212,17 +235,18 @@ function transaction(db, fn) {
 
   db.run('BEGIN');
   transactionDepth.set(db, 1);
+  let result;
   try {
-    const result = fn();
+    result = fn();
     db.run('COMMIT');
-    transactionDepth.set(db, 0);
-    saveDb(db);
-    return result;
   } catch (err) {
     transactionDepth.set(db, 0);
     try { db.run('ROLLBACK'); } catch (rbErr) { console.error('Rollback failed:', rbErr); }
     throw err;
   }
+  transactionDepth.set(db, 0);
+  saveDb(db);
+  return result;
 }
 
 module.exports = {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock, Mail, User, Building, ShieldCheck, ArrowRight, Check } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { api } from '../services/api';
@@ -28,13 +28,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [organization, setOrganization] = useState('');
-  const [role, setRole] = useState<'Finance Reviewer' | 'Admin' | 'Auditor'>('Finance Reviewer');
   const [termsAccepted, setTermsAccepted] = useState(false);
 
   const resetState = () => {
     setError('');
     setLoading(false);
   };
+
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      resetState();
+    }
+  }, [isOpen, initialMode]);
 
   const handleQuickLogin = async (demoEmail: string) => {
     setLoading(true);
@@ -66,13 +72,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (!termsAccepted) {
           throw new Error('Please accept the Terms of Service to create an account');
         }
-        const res = await api.register({ name, email, password, organization, role });
+        const res = await api.register({ name, email, password, organization });
         onAuthSuccess(res.user, res.token);
         onAddToast({ type: 'success', title: 'Account Created', message: 'Your Smart Recon account is active' });
         onClose();
       } else if (mode === 'forgot') {
         const res = await api.forgotPassword(email);
-        onAddToast({ type: 'info', title: 'Recovery Token Generated', message: `Dev token: ${res.devResetToken}` });
+        onAddToast({ type: 'info', title: 'Password Reset', message: res.message || 'Reset request accepted.' });
+        if (!res.deliveryConfigured) onAddToast({ type: 'warning', title: 'Email Not Configured', message: 'Ask an administrator to configure SMTP email delivery.' });
         setMode('signin');
       }
     } catch (err: any) {
@@ -172,18 +179,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="text-xs font-semibold text-slate-300 block mb-1">Role</label>
-              <select
-                value={role}
-                onChange={(e: any) => setRole(e.target.value)}
-                className="w-full bg-[#161F33] border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-              >
-                <option value="Finance Reviewer">Finance Reviewer (Exception Handling)</option>
-                <option value="Admin">Finance Admin (Full Access)</option>
-                <option value="Auditor">Auditor (Compliance & Logs)</option>
-              </select>
-            </div>
+            <p className="text-[10px] text-slate-400">New accounts start as Finance Reviewers. Admins and auditors are assigned separately.</p>
           </>
         )}
 
@@ -235,7 +231,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
             </div>
             {mode === 'register' && (
-              <p className="text-[10px] text-slate-400 mt-1">Must be at least 6 characters</p>
+              <p className="text-[10px] text-slate-400 mt-1">Must be at least 8 characters</p>
             )}
           </div>
         )}

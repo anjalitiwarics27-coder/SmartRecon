@@ -18,7 +18,7 @@ Smart Recon is an enterprise-grade financial operations platform engineered to a
   6. Document Sanity & Anomaly Check (detects unparseable dates e.g. `31/13/2026`, non-numeric values like `NaN`, negative quantities, and unapproved price hikes)
 - **Manual Review Queue**: Side-by-side PO vs Invoice comparison visualizer with high-contrast discrepancy highlights, reviewer audit notes, override approvals, rejections, and return-to-vendor workflows.
 - **Analytics Command Center**: Real-time KPI metrics, processing volume trends (Recharts), status breakdown donuts, and discrepancy root-cause distribution.
-- **Compliance & Immutable Audit Logging**: Server-signed activity log recording every sign-in, document ingest, reconciliation run, and review decision with actor timestamps.
+- **Compliance & Immutable Audit Logging**: Append-only activity log recording sign-ins, document ingest, reconciliation runs, review decisions, and settings changes with actor timestamps.
 - **Executive Reporting & Data Export**: Instant export to CSV and Excel (`.xlsx`) datasets.
 
 ---
@@ -49,7 +49,7 @@ For rapid demonstration and evaluation, the database is pre-seeded with 3 role-b
 
 | Role | Email | Password | Access Privileges |
 |---|---|---|---|
-| **Finance Admin** | `admin@smartrecon.io` | `Password@123` | Full administrative control & tolerance settings |
+| **Admin** | `admin@smartrecon.io` | `Password@123` | Full administrative control & tolerance settings |
 | **Finance Reviewer** | `reviewer@smartrecon.io` | `Password@123` | Exception review, overrides & reconciliation |
 | **Auditor** | `auditor@smartrecon.io` | `Password@123` | Read-only compliance logs & reporting |
 
@@ -113,6 +113,14 @@ Open your browser to:
 - **Vite Dev Server**: `http://localhost:5173`
 - **API Health Check**: `http://localhost:5001/api/health`
 
+### Production configuration
+
+Copy `server/.env.example` to `server/.env`. In production, `JWT_SECRET` is required (use a long random secret), and `NODE_ENV=production`. The application intentionally refuses to start without `JWT_SECRET` in production.
+
+Password recovery uses one-time, hashed tokens that expire after 30 minutes. To deliver reset emails, configure `APP_URL`, `SMTP_HOST`, `SMTP_FROM`, and, when required by your provider, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_SECURE`. Without SMTP configuration, no reset email can be delivered.
+
+Public contact inquiries are stored in `contact_messages`; administrators can read them through `GET /api/contact/messages`.
+
 ---
 
 ## 6. Verification of Deliverables
@@ -126,5 +134,5 @@ Open your browser to:
 - [x] Manual Review Queue with high-contrast side-by-side diff visualizer and auditable decisions
 - [x] Searchable invoices directory and detailed item modals
 - [x] Executive reports with instant CSV and Excel exports
-- [x] Immutable activity audit log tracking actor identities, IP addresses, and timestamps
+- [x] Append-only activity audit log tracking actor identities, IP addresses, and timestamps
 - [x] Comprehensive test suite with 29 passing test assertions

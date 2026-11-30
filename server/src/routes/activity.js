@@ -17,7 +17,7 @@ router.get('/logs', (req, res) => {
     }
 
     sql += ' ORDER BY timestamp DESC LIMIT ?';
-    params.push(parseInt(limit, 10));
+    params.push(Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 50)));
 
     const logs = queryAll(db, sql, params);
     res.json({ logs });

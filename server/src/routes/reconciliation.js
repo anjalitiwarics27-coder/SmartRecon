@@ -2,18 +2,22 @@ const express = require('express');
 const router = express.Router();
 const { queryAll, queryOne } = require('../db/database');
 const { runReconciliation } = require('../services/reconciliation');
+const { requireRole } = require('./auth');
 
 // POST /api/reconciliation/run - reconcile single invoice
-router.post('/run', (req, res) => {
+router.post('/run', requireRole('Admin', 'Finance Reviewer'), (req, res) => {
   try {
     const db = req.app.locals.db;
-    const { invoiceId, actorName = 'Finance User', actorRole = 'Reviewer' } = req.body;
+    const { invoiceId } = req.body;
+    const actorName = req.user?.name || 'Finance User';
+    const actorRole = req.user?.role || 'Reviewer';
 
     if (!invoiceId) {
       return res.status(400).json({ error: 'invoiceId is required' });
     }
 
     const result = runReconciliation(db, invoiceId, actorName, actorRole);
+
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -21,7 +25,7 @@ router.post('/run', (req, res) => {
 });
 
 // POST /api/reconciliation/run-all - batch run reconciliation
-router.post('/run-all', (req, res) => {
+router.post('/run-all', requireRole('Admin', 'Finance Reviewer'), (req, res) => {
   try {
     const db = req.app.locals.db;
     const invoices = queryAll(db, 'SELECT id FROM invoices');
@@ -76,7 +80,7 @@ router.get('/results', (req, res) => {
     }
 
     sql += ' GROUP BY r.id ORDER BY r.reconciliation_date DESC LIMIT ?';
-    params.push(parseInt(limit, 10));
+    params.push(Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 50)));
 
     const results = queryAll(db, sql, params);
     res.json({ results });

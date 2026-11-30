@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
-const { queryAll, queryOne, runSql } = require('../db/database');
+const { queryAll, queryOne, runSql, transaction } = require('../db/database');
 const { runReconciliation } = require('../services/reconciliation');
+const { requireRole } = require('./auth');
 
 // GET /api/reviews - list pending exceptions in the review queue
 router.get('/', (req, res) => {
@@ -71,17 +72,22 @@ router.get('/', (req, res) => {
 });
 
 // POST /api/reviews/decision - execute manual decision
-router.post('/decision', (req, res) => {
+router.post('/decision', requireRole('Admin', 'Finance Reviewer'), (req, res) => {
   try {
     const db = req.app.locals.db;
-    const { invoiceId, reconciliationId, action, reviewerName = 'Swapnil', reason, notes } = req.body;
+    const { invoiceId, reconciliationId, action, reason, notes } = req.body;
+    const reviewerName = req.user?.name || 'Reviewer';
+    const reviewerRole = req.user?.role || 'Finance Reviewer';
 
-    if (!invoiceId || !action) {
-      return res.status(400).json({ error: 'invoiceId and action are required' });
-    }
+    if (!invoiceId || !action) return res.status(400).json({ error: 'invoiceId and action are required' });
+    if (!['APPROVE', 'REJECT', 'RETURN', 'RE_RUN'].includes(action)) return res.status(400).json({ error: 'Unsupported review action' });
+    if (action !== 'RE_RUN' && !String(reason || '').trim()) return res.status(400).json({ error: 'A formal audit justification is required.' });
 
     const invoice = queryOne(db, 'SELECT * FROM invoices WHERE id = ?', [invoiceId]);
     if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
+    if (reconciliationId && !queryOne(db, 'SELECT id FROM reconciliations WHERE id = ? AND invoice_id = ?', [reconciliationId, invoiceId])) {
+      return res.status(400).json({ error: 'Reconciliation does not belong to this invoice' });
+    }
 
     let newInvoiceStatus = 'Reconciled';
     let newReviewStatus = 'Approved by Reviewer';
@@ -100,43 +106,41 @@ router.post('/decision', (req, res) => {
       newReviewStatus = `Returned to Vendor: ${reason || 'Correction Required'}`;
       newReconStatus = 'REVIEW_REQUIRED';
     } else if (action === 'RE_RUN') {
-      const recon = runReconciliation(db, invoiceId, reviewerName, 'Reviewer');
+      const recon = runReconciliation(db, invoiceId, reviewerName, reviewerRole);
       return res.json({ message: 'Reconciliation re-executed', reconciliation: recon });
     }
 
-    // Update invoice & recon
-    runSql(db, 'UPDATE invoices SET status = ?, review_status = ?, reviewer_notes = ? WHERE id = ?', [
-      newInvoiceStatus, newReviewStatus, notes || reason, invoiceId
-    ]);
-
-    if (reconciliationId) {
-      runSql(db, 'UPDATE reconciliations SET status = ?, notes = ? WHERE id = ?', [
-        newReconStatus, `Manual Review Decision: ${action} by ${reviewerName}. Notes: ${notes || reason}`, reconciliationId
-      ]);
-    }
-
-    // Record formal review audit entry
     const reviewId = uuidv4();
-    runSql(db, `
-      INSERT INTO reviews (id, invoice_id, reconciliation_id, reviewer_name, action, reason, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `, [
-      reviewId, invoiceId, reconciliationId, reviewerName, action, reason || 'Manual review completed', notes || ''
-    ]);
+    transaction(db, () => {
+      // Update invoice & recon
+      runSql(db, 'UPDATE invoices SET status = ?, review_status = ?, reviewer_notes = ? WHERE id = ?', [
+        newInvoiceStatus, newReviewStatus, notes || reason, invoiceId
+      ]);
 
-    // Record activity log
-    runSql(db, `INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
-      uuidv4(), reviewerName, 'Finance Reviewer', `REVIEW_${action}`, 'INVOICE', invoiceId,
-      `Action ${action} taken on ${invoice.invoice_number} (${invoice.supplier}). Reason: ${reason}`
-    ]);
+      if (reconciliationId) {
+        runSql(db, 'UPDATE reconciliations SET status = ?, notes = ? WHERE id = ?', [
+          newReconStatus, `Manual Review Decision: ${action} by ${reviewerName}. Notes: ${notes || reason}`, reconciliationId
+        ]);
+      }
 
-    // Send notification
-    runSql(db, `INSERT INTO notifications (id, type, title, message, link) VALUES (?, ?, ?, ?, ?)`, [
-      uuidv4(), action === 'APPROVE' ? 'success' : 'info',
-      `Review Decision: ${action}`,
-      `Invoice ${invoice.invoice_number} has been ${action.toLowerCase()}ed by ${reviewerName}.`,
-      `/invoices`
-    ]);
+      // Record formal review audit entry
+      runSql(db, `
+        INSERT INTO reviews (id, invoice_id, reconciliation_id, reviewer_name, action, reason, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, [reviewId, invoiceId, reconciliationId, reviewerName, action, reason || 'Manual review completed', notes || '']);
+
+      // Record activity log
+      runSql(db, `INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details, ip_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
+        uuidv4(), reviewerName, reviewerRole, `REVIEW_${action}`, 'INVOICE', invoiceId,
+        `Action ${action} taken on ${invoice.invoice_number} (${invoice.supplier}). Reason: ${reason}`, req.ip || '127.0.0.1'
+      ]);
+
+      // Send notification
+      runSql(db, `INSERT INTO notifications (id, type, title, message, link) VALUES (?, ?, ?, ?, ?)`, [
+        uuidv4(), action === 'APPROVE' ? 'success' : 'info', `Review Decision: ${action}`,
+        `Invoice ${invoice.invoice_number} has been processed by ${reviewerName}.`, '/invoices'
+      ]);
+    });
 
     res.json({
       message: `Review decision "${action}" recorded successfully.`,

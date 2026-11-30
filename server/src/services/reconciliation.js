@@ -149,6 +149,8 @@ function runReconciliationInTransaction(db, invoiceId, actorName, actorRole) {
     if (!item.item_desc || !String(item.item_desc).trim()) invalidInvoiceFields.push('invoice line missing description');
     if (finiteNumber(item.quantity) === null || finiteNumber(item.unit_price) === null || finiteNumber(item.total_price) === null) {
       invalidInvoiceFields.push(`invalid numeric value on invoice line "${item.item_desc || 'unknown'}"`);
+    } else if ((finiteNumber(item.quantity) ?? 0) < 0) {
+      invalidInvoiceFields.push(`negative quantity on invoice line "${item.item_desc || 'unknown'}"`);
     }
   }
 

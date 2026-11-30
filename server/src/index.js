@@ -1,6 +1,8 @@
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
 const fs = require('fs');
 
 // Load server/.env (PORT, JWT_SECRET, etc.) if present
@@ -17,6 +19,7 @@ const dashboardRouter = require('./routes/dashboard');
 const reportsRouter = require('./routes/reports');
 const activityRouter = require('./routes/activity');
 const settingsRouter = require('./routes/settings');
+const contactRouter = require('./routes/contact');
 
 // Protected resource routes (JWT-authenticated). Public: /api/health, /api/auth/*.
 const protectedRouters = [
@@ -75,9 +78,13 @@ async function startServer() {
 
     // Mount API Routes (protected resource routes require a valid JWT)
     app.use('/api/auth', authRouter);
+    app.use('/api/contact', contactRouter);
     for (const [prefix, router] of protectedRouters) {
       app.use(prefix, authenticateToken, router);
     }
+
+    // Unknown API routes must not fall through to the SPA HTML response.
+    app.use('/api', (req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
 
     // Fallback for SPA routing to serve index.html for non-API routes
     if (fs.existsSync(clientDistDir)) {
@@ -88,6 +95,12 @@ async function startServer() {
         res.sendFile(path.join(clientDistDir, 'index.html'));
       });
     }
+
+    app.use((err, req, res, next) => {
+      if (res.headersSent) return next(err);
+      const status = err.status || err.statusCode || 500;
+      res.status(status).json({ error: err.message || 'Internal server error.' });
+    });
 
     app.listen(PORT, () => {
       console.log(`====================================================`);

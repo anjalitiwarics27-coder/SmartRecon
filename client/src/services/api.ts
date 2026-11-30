@@ -68,6 +68,28 @@ export const api = {
     return res.json();
   },
 
+  async resetPassword(token: string, newPassword: string) {
+    const res = await fetch(`${API_BASE}/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, newPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Password reset failed');
+    return data;
+  },
+
+  async submitContact(payload: { name: string; email: string; subject?: string; message: string }) {
+    const res = await fetch(`${API_BASE}/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not send inquiry');
+    return data;
+  },
+
   // Dashboard
   async getDashboardStats() {
     const res = await fetch(`${API_BASE}/dashboard/stats`, { headers: getHeaders() });

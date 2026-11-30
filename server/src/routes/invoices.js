@@ -4,10 +4,10 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
-const { queryAll, queryOne, runSql } = require('../db/database');
+const { queryAll, queryOne, runSql, transaction } = require('../db/database');
 const { extractDocument } = require('../services/extractor');
 const { runReconciliation } = require('../services/reconciliation');
-const { authenticateToken } = require('./auth');
+const { requireRole } = require('./auth');
 
 // Multer storage for uploaded invoice files
 const uploadDir = path.join(__dirname, '../../uploads');
@@ -42,38 +42,25 @@ router.get('/', (req, res) => {
     const db = req.app.locals.db;
     const { status, search, limit = 50, offset = 0 } = req.query;
 
-    let sql = `
-      SELECT i.*, 
-             r.status as recon_status,
-             r.confidence_score,
-             r.discrepancy_amount
-      FROM invoices i
-      LEFT JOIN reconciliations r ON i.id = r.invoice_id
-      WHERE 1=1
-    `;
+    let where = ' WHERE 1=1';
     const params = [];
-
     if (status && status !== 'ALL') {
-      sql += ' AND (i.status = ? OR r.status = ?)';
+      where += ' AND (i.status = ? OR r.status = ?)';
       params.push(status, status);
     }
-
     if (search) {
-      sql += ' AND (i.invoice_number LIKE ? OR i.supplier LIKE ? OR i.po_number LIKE ?)';
+      where += ' AND (i.invoice_number LIKE ? OR i.supplier LIKE ? OR i.po_number LIKE ?)';
       const s = `%${search}%`;
       params.push(s, s, s);
     }
 
-    sql += ' ORDER BY i.created_at DESC LIMIT ? OFFSET ?';
-    params.push(parseInt(limit, 10), parseInt(offset, 10));
+    const from = ' FROM invoices i LEFT JOIN reconciliations r ON i.id = r.invoice_id';
+    const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 50));
+    const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
+    const invoices = queryAll(db, `SELECT i.*, r.status as recon_status, r.confidence_score, r.discrepancy_amount${from}${where} ORDER BY i.created_at DESC LIMIT ? OFFSET ?`, [...params, safeLimit, safeOffset]);
+    const countRow = queryOne(db, `SELECT COUNT(DISTINCT i.id) as total${from}${where}`, params);
 
-    const invoices = queryAll(db, sql, params);
-    const countRow = queryOne(db, 'SELECT COUNT(*) as total FROM invoices');
-
-    res.json({
-      invoices,
-      total: countRow ? countRow.total : invoices.length
-    });
+    res.json({ invoices, total: countRow?.total ?? invoices.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -120,94 +107,85 @@ router.get('/:id', (req, res) => {
   }
 });
 
-// POST /api/invoices/upload - upload file and extract
-router.post('/upload', upload.single('file'), async (req, res) => {
+// POST /api/invoices/upload - upload file, extract, and atomically persist + reconcile
+function receivePdf(req, res, next) {
+  upload.single('file')(req, res, err => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'PDF exceeds the 15 MB upload limit.' });
+    return res.status(400).json({ error: err.message || 'Invalid file format. Only text-based PDF files are supported.' });
+  });
+}
+
+router.post('/upload', requireRole('Admin', 'Finance Reviewer'), receivePdf, async (req, res) => {
+  let uploadedPath = null;
+  let keepUploadedFile = false;
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No invoice file uploaded.' });
-    }
+    if (!req.file) return res.status(400).json({ error: 'No invoice file uploaded.' });
+    uploadedPath = req.file.path;
 
     const db = req.app.locals.db;
-    const fileBuffer = fs.readFileSync(req.file.path);
+    const fileBuffer = fs.readFileSync(uploadedPath);
+    if (fileBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      return res.status(400).json({ error: 'Invalid PDF file. Only text-based PDF invoices are supported.' });
+    }
+
     const originalName = req.file.originalname;
     const mimeType = req.file.mimetype;
-
-    // Run real document extraction engine
     const extracted = await extractDocument(fileBuffer, mimeType, originalName);
-
-    // Save extracted invoice to database
     const invoiceId = uuidv4();
     const documentUrl = `/uploads/${req.file.filename}`;
+    let reconResult = null;
 
-    runSql(db, `
-      INSERT INTO invoices (
-        id, invoice_number, po_number, supplier, invoice_date, due_date,
-        subtotal, tax_amount, shipping, total_amount, currency,
-        status, extracted_raw, document_url, file_type, review_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [
-      invoiceId,
-      extracted.invoice_number,
-      extracted.po_number,
-      extracted.supplier,
-      extracted.invoice_date,
-      extracted.due_date,
-      extracted.subtotal,
-      extracted.tax_amount,
-      extracted.shipping,
-      extracted.total_amount,
-      extracted.currency || 'USD',
-      'Uploaded',
-      JSON.stringify(extracted),
-      documentUrl,
-      mimeType,
-      'Pending Review'
-    ]);
+    transaction(db, () => {
+      runSql(db, `
+        INSERT INTO invoices (
+          id, invoice_number, po_number, supplier, invoice_date, due_date,
+          subtotal, tax_amount, shipping, total_amount, currency,
+          status, extracted_raw, document_url, file_type, review_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        invoiceId, extracted.invoice_number, extracted.po_number || null, extracted.supplier,
+        extracted.invoice_date, extracted.due_date || null, extracted.subtotal, extracted.tax_amount,
+        extracted.shipping, extracted.total_amount, extracted.currency || 'USD', 'Uploaded',
+        JSON.stringify(extracted), documentUrl, mimeType, 'Pending Review'
+      ]);
 
-    // Save line items
-    if (extracted.items && extracted.items.length > 0) {
-      for (const item of extracted.items) {
+      for (const item of extracted.items || []) {
         runSql(db, `
           INSERT INTO invoice_items (id, invoice_id, item_desc, quantity, unit_price, total_price)
           VALUES (?, ?, ?, ?, ?, ?)
-        `, [
-          uuidv4(),
-          invoiceId,
-          item.item_desc,
-          item.quantity,
-          item.unit_price,
-          item.total_price
-        ]);
+        `, [uuidv4(), invoiceId, item.item_desc, item.quantity, item.unit_price, item.total_price]);
       }
-    }
 
-    // Check if auto-reconciliation is active
-    const autoMatchSetting = queryOne(db, "SELECT value FROM settings WHERE key = 'auto_match_on_upload'");
-    let reconResult = null;
-    if (!autoMatchSetting || autoMatchSetting.value === 'true') {
-      reconResult = runReconciliation(db, invoiceId, 'Upload Processing Agent', 'System');
-    }
+      const autoMatchSetting = queryOne(db, "SELECT value FROM settings WHERE key = 'auto_match_on_upload'");
+      if (!autoMatchSetting || autoMatchSetting.value === 'true') {
+        reconResult = runReconciliation(db, invoiceId, req.user?.name || 'Upload Processing Agent', req.user?.role || 'System');
+      }
 
-    // Log upload event
-    runSql(db, `INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
-      uuidv4(), 'Finance User', 'Operations', 'INVOICE_UPLOAD', 'INVOICE', invoiceId,
-      `Uploaded ${originalName}. Extracted Invoice ${extracted.invoice_number} from ${extracted.supplier} ($${extracted.total_amount})`
-    ]);
-
-    res.status(201).json({
-      message: 'Invoice uploaded and processed successfully',
-      invoiceId,
-      extracted,
-      reconciliation: reconResult
+      runSql(db, `
+        INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details, ip_address)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        uuidv4(), req.user?.name || 'Upload Processing Agent', req.user?.role || 'System', 'INVOICE_UPLOAD', 'INVOICE', invoiceId,
+        `Uploaded ${originalName}. Extracted Invoice ${extracted.invoice_number} from ${extracted.supplier} ($${extracted.total_amount})`, req.ip || '127.0.0.1'
+      ]);
     });
+
+    keepUploadedFile = true;
+    res.status(201).json({ message: 'Invoice uploaded and processed successfully', invoiceId, extracted, reconciliation: reconResult });
   } catch (err) {
     console.error('Upload processing error:', err);
     res.status(500).json({ error: err.message || 'Error processing uploaded file' });
+  } finally {
+    // A rejected or partially processed upload must not leave an orphan file behind.
+    if (uploadedPath && !keepUploadedFile && fs.existsSync(uploadedPath)) {
+      try { fs.unlinkSync(uploadedPath); } catch { /* preserve the original processing result */ }
+    }
   }
 });
 
 // POST /api/invoices/:id/correct - user manual field correction
-router.post('/:id/correct', (req, res) => {
+router.post('/:id/correct', requireRole('Admin', 'Finance Reviewer'), (req, res) => {
   try {
     const db = req.app.locals.db;
     const { id } = req.params;
@@ -215,53 +193,64 @@ router.post('/:id/correct', (req, res) => {
 
     const existing = queryOne(db, 'SELECT id FROM invoices WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ error: 'Invoice not found' });
+    if (!invoice_number || !supplier || !invoice_date) return res.status(400).json({ error: 'Invoice number, supplier, and invoice date are required.' });
+    if (items !== undefined && !Array.isArray(items)) return res.status(400).json({ error: 'items must be an array.' });
 
-    runSql(db, `
-      UPDATE invoices
-      SET invoice_number = ?, po_number = ?, supplier = ?, invoice_date = ?,
-          subtotal = ?, tax_amount = ?, shipping = ?, total_amount = ?
-      WHERE id = ?
-    `, [
-      invoice_number, po_number, supplier, invoice_date,
-      parseFloat(subtotal) || 0, parseFloat(tax_amount) || 0, parseFloat(shipping) || 0, parseFloat(total_amount) || 0,
-      id
-    ]);
+    const amounts = [subtotal, tax_amount, shipping, total_amount].map(strictFiniteNumber);
+    if (amounts.some(value => value === null)) return res.status(400).json({ error: 'All monetary fields must be finite numbers.' });
 
-    // Replace items if provided
-    if (items && Array.isArray(items)) {
-      runSql(db, 'DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
-      for (const item of items) {
-        runSql(db, `
-          INSERT INTO invoice_items (id, invoice_id, item_desc, quantity, unit_price, total_price)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `, [
-          uuidv4(), id, item.item_desc, parseFloat(item.quantity) || 0, parseFloat(item.unit_price) || 0, parseFloat(item.total_price) || 0
-        ]);
+    let reconResult;
+    transaction(db, () => {
+      runSql(db, `
+        UPDATE invoices
+        SET invoice_number = ?, po_number = ?, supplier = ?, invoice_date = ?,
+            subtotal = ?, tax_amount = ?, shipping = ?, total_amount = ?
+        WHERE id = ?
+      `, [invoice_number, po_number || null, supplier, invoice_date, ...amounts, id]);
+
+      if (Array.isArray(items)) {
+        runSql(db, 'DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
+        for (const item of items) {
+          const quantity = strictFiniteNumber(item.quantity);
+          const unitPrice = strictFiniteNumber(item.unit_price);
+          const totalPrice = strictFiniteNumber(item.total_price);
+          if (!item.item_desc || quantity === null || unitPrice === null || totalPrice === null) {
+            throw new Error('Every invoice line requires a description and finite quantity, unit price, and total price.');
+          }
+          runSql(db, `
+            INSERT INTO invoice_items (id, invoice_id, item_desc, quantity, unit_price, total_price)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `, [uuidv4(), id, item.item_desc, quantity, unitPrice, totalPrice]);
+        }
       }
-    }
 
-    // Re-run reconciliation with corrected inputs
-    const reconResult = runReconciliation(db, id, 'Reviewer', 'Manual Correction');
-
-    res.json({
-      message: 'Invoice fields updated and re-reconciled',
-      reconciliation: reconResult
+      reconResult = runReconciliation(db, id, req.user?.name || 'Reviewer', req.user?.role || 'Manual Correction');
     });
+
+    res.json({ message: 'Invoice fields updated and re-reconciled', reconciliation: reconResult });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
 });
 
+function strictFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 // DELETE /api/invoices/:id - delete record
-router.delete('/:id', (req, res) => {
+router.delete('/:id', requireRole('Admin'), (req, res) => {
   try {
     const db = req.app.locals.db;
     const { id } = req.params;
-    runSql(db, 'DELETE FROM discrepancies WHERE reconciliation_id IN (SELECT id FROM reconciliations WHERE invoice_id = ?)', [id]);
-    runSql(db, 'DELETE FROM reconciliations WHERE invoice_id = ?', [id]);
-    runSql(db, 'DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
-    runSql(db, 'DELETE FROM reviews WHERE invoice_id = ?', [id]);
-    runSql(db, 'DELETE FROM invoices WHERE id = ?', [id]);
+    transaction(db, () => {
+      runSql(db, 'DELETE FROM discrepancies WHERE reconciliation_id IN (SELECT id FROM reconciliations WHERE invoice_id = ?)', [id]);
+      runSql(db, 'DELETE FROM reconciliations WHERE invoice_id = ?', [id]);
+      runSql(db, 'DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
+      runSql(db, 'DELETE FROM reviews WHERE invoice_id = ?', [id]);
+      runSql(db, 'DELETE FROM invoices WHERE id = ?', [id]);
+    });
 
     res.json({ message: 'Invoice removed successfully' });
   } catch (err) {

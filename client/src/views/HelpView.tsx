@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { api } from '../services/api';
 import {
   HelpCircle,
   FileCheck,
@@ -19,6 +20,7 @@ interface HelpViewProps {
 export const HelpView: React.FC<HelpViewProps> = ({ onAddToast }) => {
   const [activeFaq, setActiveFaq] = useState<number | null>(0);
   const [submitted, setSubmitted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [form, setForm] = useState({ name: '', email: '', subject: '', message: '' });
 
   const faqs = [
@@ -40,11 +42,20 @@ export const HelpView: React.FC<HelpViewProps> = ({ onAddToast }) => {
     }
   ];
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.name || !form.email || !form.message) return;
-    setSubmitted(true);
-    onAddToast({ type: 'success', title: 'Message Sent', message: 'Technical support has received your ticket.' });
+    setSubmitting(true);
+    try {
+      await api.submitContact(form);
+      setSubmitted(true);
+      setForm({ name: '', email: '', subject: '', message: '' });
+      onAddToast({ type: 'success', title: 'Ticket Submitted', message: 'Your support request has been saved.' });
+    } catch (err: any) {
+      onAddToast({ type: 'error', title: 'Could Not Submit', message: err.message || 'Please try again.' });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -67,7 +78,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ onAddToast }) => {
           </div>
           <h3 className="text-sm font-bold text-white">Import Purchase Orders</h3>
           <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-            Ensure your PO registry is populated either via the Excel/CSV import wizard or manual entry before ingesting supplier invoices.
+            Ensure your PO registry is populated via the Excel/CSV import wizard before ingesting supplier invoices.
           </p>
         </div>
 
@@ -188,10 +199,11 @@ export const HelpView: React.FC<HelpViewProps> = ({ onAddToast }) => {
 
               <button
                 type="submit"
-                className="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md hover:from-indigo-500 hover:to-purple-500 transition-all flex items-center justify-center gap-2"
+                disabled={submitting}
+                className="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md hover:from-indigo-500 hover:to-purple-500 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>Send Support Request</span>
+                <span>{submitting ? 'Submitting…' : 'Send Support Request'}</span>
               </button>
             </form>
           )}

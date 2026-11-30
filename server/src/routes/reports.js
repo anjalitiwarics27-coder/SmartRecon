@@ -38,6 +38,7 @@ router.get('/export/:format', (req, res) => {
   try {
     const db = req.app.locals.db;
     const format = req.params.format.toLowerCase();
+    if (!['csv', 'xlsx'].includes(format)) return res.status(400).json({ error: 'Unsupported export format. Use csv or xlsx.' });
 
     const rows = queryAll(db, `
       SELECT i.invoice_number AS 'Invoice Number',

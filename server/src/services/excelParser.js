@@ -25,7 +25,11 @@ function parseSpreadsheet(fileBuffer, originalName) {
     item_desc: findMatchingHeader(headers, ['item description', 'item_desc', 'description', 'product', 'product_name', 'item name', 'item']),
     quantity: findMatchingHeader(headers, ['quantity', 'qty', 'ordered_qty', 'units', 'count']),
     unit_price: findMatchingHeader(headers, ['unit price', 'unit_price', 'price', 'rate', 'rate_per_unit', 'cost']),
-    total_amount: findMatchingHeader(headers, ['total value', 'total', 'line_total', 'total_amount', 'subtotal', 'amount'])
+    total_amount: findMatchingHeader(headers, ['line total', 'line_total', 'total value', 'total', 'total_amount', 'subtotal', 'amount']),
+    tax_amount: findMatchingHeader(headers, ['tax amount', 'tax_amount', 'tax', 'vat']),
+    shipping: findMatchingHeader(headers, ['shipping', 'freight', 'delivery']),
+    currency: findMatchingHeader(headers, ['currency', 'currency_code']),
+    status: findMatchingHeader(headers, ['status', 'po status', 'approval status'])
   };
 
   return {

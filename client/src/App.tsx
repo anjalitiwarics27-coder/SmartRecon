@@ -17,6 +17,7 @@ import { ReportsView } from './views/ReportsView';
 import { ActivityLogView } from './views/ActivityLogView';
 import { SettingsView } from './views/SettingsView';
 import { HelpView } from './views/HelpView';
+import { ResetPasswordView } from './views/ResetPasswordView';
 import { api } from './services/api';
 import { User, NotificationItem, DashboardStats } from './types';
 import confetti from 'canvas-confetti';
@@ -42,6 +43,7 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [loadingStats, setLoadingStats] = useState(true);
   const [isReconciling, setIsReconciling] = useState(false);
+  const canOperate = user?.role === 'Admin' || user?.role === 'Finance Reviewer';
 
   const addToast = (toast: Omit<ToastMessage, 'id'>) => {
     const id = Date.now().toString() + Math.random().toString(36).substring(2, 6);
@@ -117,7 +119,7 @@ export const App: React.FC = () => {
         setIsGlobalSearchOpen((v) => !v);
         return;
       }
-      if (isMod && e.key === 'r' && currentView === 'reconciliation') {
+      if (isMod && e.key === 'r' && currentView === 'reconciliation' && canOperate) {
         e.preventDefault();
         handleBatchReconcile();
         return;
@@ -131,20 +133,10 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentView]);
-
-  const handleSwitchRole = (newRole: 'Admin' | 'Finance Reviewer' | 'Auditor') => {
-    const roleData: Record<string, { name: string; email: string }> = {
-      Admin: { name: 'Swapnil', email: 'admin@smartrecon.io' },
-      'Finance Reviewer': { name: 'Sujal Keshri', email: 'reviewer@smartrecon.io' },
-      Auditor: { name: 'Arjun', email: 'auditor@smartrecon.io' },
-    };
-    const target = roleData[newRole];
-    setUser({ id: `user-${newRole.toLowerCase()}`, name: target.name, email: target.email, role: newRole, organization: 'Volt Enterprise Finance' });
-    addToast({ type: 'info', title: 'Active Role Switched', message: `Now operating with ${newRole} privileges as ${target.name}.` });
-  };
+  }, [currentView, canOperate]);
 
   const handleBatchReconcile = async () => {
+    if (!canOperate) return;
     setIsReconciling(true);
     try {
       const res = await api.runAllReconciliations();
@@ -186,6 +178,11 @@ export const App: React.FC = () => {
     );
   }
 
+  if (window.location.pathname.replace(/\/$/, '') === '/reset-password') {
+    const token = new URLSearchParams(window.location.search).get('token') || '';
+    return <ResetPasswordView token={token} onCancel={() => { window.history.replaceState({}, '', '/'); window.location.reload(); }} />;
+  }
+
   // Public landing page
   if (currentView === 'landing') {
     return (
@@ -193,7 +190,7 @@ export const App: React.FC = () => {
         <LandingPage
           onOpenSignIn={() => { setAuthMode('signin'); setIsAuthOpen(true); }}
           onOpenRegister={() => { setAuthMode('register'); setIsAuthOpen(true); }}
-          onEnterApp={() => setCurrentView('dashboard')}
+          onEnterApp={() => { if (user) setCurrentView('dashboard'); else { setAuthMode('signin'); setIsAuthOpen(true); } }}
           onShowLegal={(type) => setLegalModal(type)}
         />
         <AuthModal
@@ -237,7 +234,6 @@ export const App: React.FC = () => {
       <div className={`flex-1 flex flex-col transition-all duration-300 ${sidebarCollapsed ? 'pl-20' : 'pl-64'}`}>
         <Navbar
           user={user}
-          onSwitchRole={handleSwitchRole}
           onNavigate={(v) => setCurrentView(v)}
           notifications={notifications}
           onOpenNotifications={() => setIsNotifDrawerOpen(true)}

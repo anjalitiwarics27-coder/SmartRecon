@@ -598,19 +598,18 @@ dates.)
 discrepancy_amount = `invoice.total_amount`, rules `PO Existence Validation`, **return early**.
 
 **Stage 2 — Supplier Verification.** Normalize both suppliers (lowercase, strip non-alphanumeric);
-match if either `includes` the other; else `CRITICAL` discrepancy `Supplier Identity`.
+require normalized equality; otherwise emit a `CRITICAL` `Supplier Identity` discrepancy.
 
 **Stage 3 — Line-Item Matching.** For each `invoice_item`, find matching `po_item`:
-- `strict_line_items===true`: exact lowercase description equality;
-- else substring either way **or** first-12-chars equality.
+- `strict_line_items===true`: normalized exact description equality;
+- otherwise normalized substring matching is allowed. Matching is one-to-one.
 - **Uncontracted item** (no match): `HIGH` discrepancy, variance = line total; `continue`.
 - **Unit price check**: `|invUnit - poUnit| > 0.01` → discrepancy; severity **`CRITICAL` if
   invoiced > PO (price hike)** else `LOW` (discount); variance = `|diff| * qty`; adds to line
   variance. `field_name='<desc> - Unit Price'`.
-- **Quantity check**: `|invQty - poQty| > 0.001` → discrepancy; severity **`HIGH` if overbilled
-  (invQty > poQty)** else `MEDIUM` (partial shipment); variance = `|diff| * poUnit`; adds to line
-  variance. `field_name='<desc> - Quantity'`. (Note `qtyTolPct` is read but **not** used in this
-  check.)
+- **Quantity check**: differences beyond `quantity_tolerance_percent` → discrepancy; severity **`HIGH`
+  if overbilled** else `MEDIUM`; variance = `|diff| * poUnit`. `field_name='<desc> - Quantity'`.
+  Contracted PO lines absent from the invoice are also flagged.
 
 **Stage 4 — Header totals / Tolerance.** `amountDiff = invoice.total_amount - po.total_amount`;
 `absAmountDiff`; `pctAmountDiff = abs / po.total_amount *100`. (Line-item variances accumulated in
@@ -980,37 +979,30 @@ Uses temp DB / real server code paths. (No client tests; no coverage tool.)
   invoice/PO number patterns specific; line-item parsing handles spaced + compact forms with
   arithmetic check; can produce `corruptFlags`; `confidence` heuristic. Manual `correct` endpoint
   exists for fixing.
-- **Sum-mismatch flag bug:** total sum check **pushes `corruptFlags` but does not set
-  `isCorrupt=true`**; such invoices may not be `CORRUPT` from this check alone.
-- **`qtyTolPct` read but not applied** in quantity check (effectively 0% strict). `strictItems`
-  toggles exact vs substring match.
-- **`totalLineVariance` accumulated but not used** in final amount check (header totals vs PO
-  totals used).
-- **`require_approval_mismatch` not enforced**; **roles not enforced** server-side; **Auditor
-  read-only is UI-only**; **role-switch UI-only**; `reviewer_id` set on review but not used for
-  permissions.
-- **`forgot-password` mock** (`devResetToken`, no email/reset); no rate limiting; **default JWT
-  secret**; CORS `*`; `/uploads` public.
+- **`require_approval_mismatch` does not require two distinct reviewers**; mismatch review is still
+  required, and mutating routes require `Admin` or `Finance Reviewer`. `Auditor` is read-only.
+- **No login rate limiting**; CORS is open; `/uploads` is public; production requires a strong
+  `JWT_SECRET`. Password reset requires SMTP configuration for email delivery.
+- **No separate goods-receipt table**: the third matching source is contracted PO quantity.
 - **`mysql2` removed in working tree; uses sql.js/SQLite**; commit `c68fc5b` message says
   "migrate server to mysql2" but tree shows sql.js (likely mid-change/revert). **`dotenv`
   loaded**; no DB env. `server/smart_recon.sqlite` gitignored; `saveDb` whole-file rewrite;
   `transaction()` not used everywhere; `PRAGMA foreign_keys = ON;` + nested transactions +
 deferred `saveDb` (recent hardening). `deleted server/uploads/.gitkeep` in working
   tree; `.gitignore` `!server/uploads/.gitkeep`.
-- **Purchase-order import**: hard-coded **18% tax**; **50 shipping** added only on create + total;
-  asymmetry create vs update; no separate manual PO create endpoint; `raw:true` XLSX recent fix;
-  no `ORD-` prefix forcing (recent fix).
+- **No separate manual single-PO create endpoint**; use spreadsheet import. `raw:true` XLSX parsing
+  and atomic imports are supported; PO totals use explicit tax/shipping values, never a hard-coded 18% or $50.
 - **Recent local-time date fixes** in extractor (not UTC) to avoid day shift.
 - **Reconciliation message tweak**: no `ORD-` prefix added to `po_number` strings (recent fix).
 - **Nested `Smart-recon/`** separate repo; **`.vscode/` gitignored** though `tasks.json` exists
-  locally; **`.gitkeep` deleted** locally.
+  locally; `server/uploads/.gitkeep` is tracked.
 - **`client/dist` committed**; rebuilt bundle `index-rGt8ovZ_.js` vs `index-DS_LJ5Mp.js`.
 - **Reports XLSX** now `?token=`; server `authenticateToken` must read `req.query.token` (it
   does); CSV already did.
-- No `.env.example`; no migrations; no TypeScript on server; no lint; no client tests.
+- `server/.env.example` provided; no automatic schema migration framework; no TypeScript on server; no lint; no client test runner.
 - Frontend `App` vs built `dist` bundle differences; standalone `landing` view vs built variant.
-- `LandingPage` contact form shows success without sending; HelpView support form shows success
-  without sending. `getDashboardStats` exact field names may vary; client reads defensively.
+- Public contact and Help support forms persist inquiries through `/api/contact`; no external support
+  email is sent. `getDashboardStats` exact field names may vary; client reads defensively.
 - `npm start` requires `client/dist` for unified serving; otherwise API-only + no SPA fallback.
 - `GET /api/reconciliation/results` vs `/:id` ordering; `/api/invoices/:id` after `/upload` etc.
 - Windows `start.bat`; paths with backslashes; PowerShell `grep` unavailable (use `Select-String`

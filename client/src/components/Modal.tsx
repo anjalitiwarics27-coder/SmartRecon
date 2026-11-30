@@ -25,12 +25,18 @@ export const Modal: React.FC<ModalProps> = ({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (isOpen) {
-      el.showModal();
-      document.body.style.overflow = 'hidden';
-    } else {
-      el.close();
-      document.body.style.overflow = '';
+    try {
+      if (isOpen) {
+        // Native <dialog>.showModal() throws InvalidStateError if already open.
+        // Don't render `open` attribute; drive it purely via showModal()/close().
+        if (!el.open) el.showModal();
+        document.body.style.overflow = 'hidden';
+      } else {
+        if (el.open) el.close();
+        document.body.style.overflow = '';
+      }
+    } catch {
+      /* ignore dialog state races */
     }
   }, [isOpen]);
 
@@ -54,7 +60,6 @@ export const Modal: React.FC<ModalProps> = ({
     <dialog
       ref={ref}
       onClose={onClose}
-      open={isOpen}
       className={`rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl p-0 ${width} max-h-[88vh] backdrop-blur-sm fade-in`}
       onClick={(e) => {
         if ((e.target as HTMLElement) === e.currentTarget) onClose();
