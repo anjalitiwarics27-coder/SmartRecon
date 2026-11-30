@@ -1,5 +1,46 @@
 const pdfParse = require('pdf-parse');
 
+const MONTHS = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+function makeDate(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  const value = new Date(Date.UTC(y, m - 1, d));
+  if (value.getUTCFullYear() !== y || value.getUTCMonth() !== m - 1 || value.getUTCDate() !== d) return null;
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+// Parse invoice dates without allowing JavaScript to shift them across timezones.
+function parseInvoiceDate(rawValue) {
+  const raw = String(rawValue || '').trim().replace(/[,]+/g, '');
+  let match = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (match) return makeDate(match[1], match[2], match[3]);
+
+  match = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (match) {
+    const first = Number(match[1]);
+    const second = Number(match[2]);
+    // ISO-independent slash input is month/day/year; unambiguous reversed input is day/month/year.
+    return first > 12 ? makeDate(match[3], second, first) : makeDate(match[3], first, second);
+  }
+
+  match = raw.match(/^([A-Za-z]+)\s+(\d{1,2})\s+(\d{4})$/);
+  if (match && MONTHS[match[1].slice(0, 3).toLowerCase()]) {
+    return makeDate(match[3], MONTHS[match[1].slice(0, 3).toLowerCase()], match[2]);
+  }
+
+  match = raw.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+  if (match && MONTHS[match[2].slice(0, 3).toLowerCase()]) {
+    return makeDate(match[3], MONTHS[match[2].slice(0, 3).toLowerCase()], match[1]);
+  }
+
+  return null;
+}
+
 async function extractDocument(fileBuffer, mimeType, originalName) {
   if (mimeType === 'application/pdf') {
     return await extractFromPdf(fileBuffer, originalName);
@@ -20,7 +61,7 @@ async function extractFromPdf(buffer, filename) {
   let isCorrupt = false;
 
   // 1. Detect explicit QA / Corrupt test flags
-  if (text.includes('CORRUPT') || text.includes('FATAL QA TEST FLAG') || text.includes('ERROR TESTING') || text.includes('QA Test Failed')) {
+  if (/\bCORRUPT\b|FATAL QA TEST FLAG|ERROR TESTING|QA TEST FAILED/i.test(text)) {
     isCorrupt = true;
     corruptFlags.push('Document explicitly marked as Corrupt / QA Test Failure');
   }
@@ -50,18 +91,17 @@ async function extractFromPdf(buffer, filename) {
     }
   }
 
-  // 3. Extract Invoice Number
-  let invoiceNumber = '';
-  const invMatch = text.match(/(?:^|\n)\s*Invoice\s*(?:Number|No\.?|#)?\s*[:#]\s*([A-Za-z0-9\-_\[\]]+)/i);
+  // 3. Extract Invoice Number (never invent an invoice identity)
+  let invoiceNumber = 'UNKNOWN-INVOICE';
+  const invMatch = text.match(/(?:^|\n)[ \t]*Invoice[ \t]*(?:Number|No\.?|#)?(?:[ \t]*[:#][ \t]*|[ \t]+)([A-Za-z0-9][A-Za-z0-9\-_\[\]]+)/i);
   if (invMatch) {
     invoiceNumber = invMatch[1].trim();
   } else {
-    // Generate fallback if not found
-    invoiceNumber = `INV-${Date.now().toString().slice(-6)}`;
+    isCorrupt = true;
     corruptFlags.push('Missing explicit Invoice # header');
   }
 
-  if (invoiceNumber.includes('ERROR') || invoiceNumber.includes('[') || invoiceNumber.includes('INVALID')) {
+  if (/error|\[|invalid/i.test(invoiceNumber)) {
     isCorrupt = true;
     corruptFlags.push(`Corrupt Invoice ID flagged: ${invoiceNumber}`);
   }
@@ -77,33 +117,32 @@ async function extractFromPdf(buffer, filename) {
     }
   }
 
-  // 5. Extract Date
-  let invoiceDate = new Date().toISOString().split('T')[0];
-  const dateMatch = text.match(/Date:\s*([A-Za-z0-9\/\-,\s]+)/i);
+  // 5. Extract Date (never silently substitute today or roll invalid calendar days over)
+  let invoiceDate = '0000-00-00';
+  const dateMatch = text.match(/(?:^|\n)[ \t]*(?:Invoice[ \t]+)?Date:[ \t]*([^\n\r]+)/i);
   if (dateMatch) {
-    const rawDateStr = dateMatch[1].split('\n')[0].trim();
-    if (rawDateStr.includes('00/00/0000') || rawDateStr.includes('31/13/2026') || rawDateStr.includes('Invalid')) {
+    const rawDateStr = dateMatch[1].trim();
+    const parsedDate = parseInvoiceDate(rawDateStr);
+    if (parsedDate) {
+      invoiceDate = parsedDate;
+    } else {
       isCorrupt = true;
       corruptFlags.push(`Invalid or malformed date detected: ${rawDateStr}`);
-      invoiceDate = '0000-00-00';
-    } else {
-      const parsed = new Date(rawDateStr);
-      if (!isNaN(parsed.getTime())) {
-        invoiceDate = parsed.toISOString().split('T')[0];
-      } else {
-        invoiceDate = rawDateStr;
-      }
     }
+  } else {
+    isCorrupt = true;
+    corruptFlags.push('Missing explicit invoice date');
   }
 
   // 4a. Extract Due Date (when present)
   let dueDate = null;
-  const dueMatch = text.match(/(?:^|\n)\s*Due\s*Date\s*:\s*([A-Za-z0-9\/\-\s]+)/i);
+  const dueMatch = text.match(/(?:^|\n)[ \t]*Due[ \t]*Date:[ \t]*([^\n\r]+)/i);
   if (dueMatch) {
-    const raw = dueMatch[1].split('\n')[0].trim();
-    if (/^\d{4}-\d{2}-\d{2}$|^\d{2,4}\/\d{2}\/\d{4}$/.test(raw)) {
-      const parsed = new Date(raw.replace(/\//g, '-'));
-      dueDate = isNaN(parsed.getTime()) ? raw : parsed.toISOString().split('T')[0];
+    const raw = dueMatch[1].trim();
+    dueDate = parseInvoiceDate(raw);
+    if (!dueDate) {
+      isCorrupt = true;
+      corruptFlags.push(`Invalid due date: ${raw}`);
     }
   }
 
@@ -217,18 +256,25 @@ async function extractFromPdf(buffer, filename) {
   const totalMatch = text.match(/(?:^|\n)\s*(?:Grand\s*)?Total\s*:\s*\$?\s*(-?[0-9,]+(?:\.[0-9]{1,2})?)/i);
   if (totalMatch) {
     totalAmount = parseFloat(totalMatch[1].replace(/,/g, ''));
+  } else {
+    isCorrupt = true;
+    corruptFlags.push('Missing explicit total amount');
+  }
+
+  if (/\bNaN\b/i.test(text)) {
+    isCorrupt = true;
+    corruptFlags.push('Non-numeric arithmetic corruption: NaN');
   }
 
   // 7a. Extract Currency hint (optional, default USD)
   const currencyMatch = text.match(/(?:^|\n)\s*Currency\s*:\s*([A-Z]{3})/i);
   const currency = currencyMatch ? currencyMatch[1].toUpperCase() : 'USD';
 
-  // Check overall arithmetic sanity
-  if (!isCorrupt && subtotal > 0 && totalAmount > 0) {
-    const calculatedTotal = subtotal + taxAmount + shipping;
-    if (Math.abs(calculatedTotal - totalAmount) > 1.0) {
-      corruptFlags.push(`Sum calculation mismatch: Subtotal ($${subtotal}) + Tax ($${taxAmount}) + Shipping ($${shipping}) = $${calculatedTotal.toFixed(2)}, but document displays Total: $${totalAmount}`);
-    }
+  // Check overall arithmetic sanity independently of other corruption findings.
+  const calculatedTotal = subtotal + taxAmount + shipping;
+  if (totalMatch && Math.abs(calculatedTotal - totalAmount) > 0.01) {
+    isCorrupt = true;
+    corruptFlags.push(`Sum calculation mismatch: Subtotal ($${subtotal}) + Tax ($${taxAmount}) + Shipping ($${shipping}) = $${calculatedTotal.toFixed(2)}, but document displays Total: $${totalAmount}`);
   }
 
   // Calculate confidence score
@@ -251,7 +297,7 @@ async function extractFromPdf(buffer, filename) {
     subtotal: subtotal || items.reduce((acc, it) => acc + (it.total_price || 0), 0),
     tax_amount: taxAmount,
     shipping,
-    total_amount: totalAmount || (subtotal + taxAmount + shipping),
+    total_amount: totalMatch ? totalAmount : calculatedTotal,
     currency,
     items,
     raw_text: text.slice(0, 1500)

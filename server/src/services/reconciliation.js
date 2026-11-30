@@ -1,266 +1,429 @@
 const { v4: uuidv4 } = require('uuid');
-const { queryOne, queryAll, runSql } = require('../db/database');
+const { queryOne, queryAll, runSql, transaction } = require('../db/database');
 
-function runReconciliation(db, invoiceId, actorName = 'System Engine', actorRole = 'Automated Agent') {
-  const invoice = queryOne(db, 'SELECT * FROM invoices WHERE id = ?', [invoiceId]);
-  if (!invoice) {
-    throw new Error(`Invoice with ID ${invoiceId} not found.`);
+const MONEY_EPSILON = 0.01;
+const QUANTITY_EPSILON = 0.001;
+
+function money(value) {
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+function finiteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function normalizeText(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function normalizePoNumber(value) {
+  return normalizeText(value);
+}
+
+function normalizeDescription(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function descriptionMatches(invoiceDescription, poDescription, strictItems) {
+  const invoice = normalizeDescription(invoiceDescription);
+  const po = normalizeDescription(poDescription);
+  if (!invoice || !po) return false;
+  if (invoice === po) return true;
+  return !strictItems && (invoice.includes(po) || po.includes(invoice));
+}
+
+function supplierMatches(invoiceSupplier, poSupplier) {
+  const invoice = normalizeText(invoiceSupplier);
+  const po = normalizeText(poSupplier);
+  return Boolean(invoice && po && invoice === po);
+}
+
+function parseDateOnly(value) {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  let match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let year;
+  let month;
+  let day;
+
+  if (match) {
+    [, year, month, day] = match;
+  } else {
+    match = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!match) return null;
+    // Reconciliation accepts ISO dates and unambiguous US slash dates from imports.
+    month = match[1].padStart(2, '0');
+    day = match[2].padStart(2, '0');
+    year = match[3];
   }
 
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return null;
+  return Date.UTC(y, m - 1, d);
+}
+
+function isValidDateOnly(value) {
+  return parseDateOnly(value) !== null;
+}
+
+function nonNegativeSetting(value, fallback) {
+  const parsed = finiteNumber(value);
+  return parsed !== null && parsed >= 0 ? parsed : fallback;
+}
+
+function discrepancy(fieldName, expected, actual, variance, severity, description) {
+  return {
+    field_name: fieldName,
+    expected_value: String(expected),
+    actual_value: String(actual),
+    variance_amount: money(variance || 0),
+    severity,
+    description,
+  };
+}
+
+function addAmountCheck(discrepancies, fieldName, expected, actual, description, severity = 'LOW') {
+  const expectedAmount = finiteNumber(expected) ?? 0;
+  const actualAmount = finiteNumber(actual) ?? 0;
+  const variance = money(actualAmount - expectedAmount);
+  if (Math.abs(variance) <= MONEY_EPSILON) return;
+  discrepancies.push(discrepancy(
+    fieldName,
+    `$${money(expectedAmount).toFixed(2)}`,
+    `$${money(actualAmount).toFixed(2)}`,
+    variance,
+    severity,
+    `${description} Variance: $${variance.toFixed(2)}.`
+  ));
+}
+
+function runReconciliation(db, invoiceId, actorName = 'System Engine', actorRole = 'Automated Agent') {
+  return transaction(db, () => runReconciliationInTransaction(db, invoiceId, actorName, actorRole));
+}
+
+function runReconciliationInTransaction(db, invoiceId, actorName, actorRole) {
+  const invoice = queryOne(db, 'SELECT * FROM invoices WHERE id = ?', [invoiceId]);
+  if (!invoice) throw new Error(`Invoice with ID ${invoiceId} not found.`);
+
   const invoiceItems = queryAll(db, 'SELECT * FROM invoice_items WHERE invoice_id = ?', [invoiceId]);
-
-  // Load configuration tolerances
   const settingsRows = queryAll(db, 'SELECT key, value FROM settings');
-  const settings = {};
-  settingsRows.forEach(r => { settings[r.key] = r.value; });
+  const settings = Object.fromEntries(settingsRows.map(row => [row.key, row.value]));
 
-  const amountTolPct = parseFloat(settings['amount_tolerance_percent'] || '1.0');
-  const amountTolAbs = parseFloat(settings['amount_tolerance_absolute'] || '10.00');
-  const qtyTolPct = parseFloat(settings['quantity_tolerance_percent'] || '0.0');
-  const dateTolDays = parseInt(settings['date_tolerance_days'] || '15', 10);
-  const strictItems = settings['strict_line_items'] === 'true';
+  const amountTolPct = nonNegativeSetting(settings.amount_tolerance_percent, 1.0);
+  const amountTolAbs = nonNegativeSetting(settings.amount_tolerance_absolute, 10.0);
+  const qtyTolPct = nonNegativeSetting(settings.quantity_tolerance_percent, 0.0);
+  const dateTolDays = Math.floor(nonNegativeSetting(settings.date_tolerance_days, 15));
+  const strictItems = settings.strict_line_items === undefined
+    ? true
+    : String(settings.strict_line_items).toLowerCase() === 'true';
 
   const discrepancies = [];
-  let status = 'MATCHED';
-  let confidenceScore = 100.0;
-  let notes = '';
-
-  // 1. Check if invoice is corrupt or flagged during extraction
   let extractedMeta = {};
   try {
     if (invoice.extracted_raw) extractedMeta = JSON.parse(invoice.extracted_raw);
-  } catch (e) {}
-
-  if (extractedMeta.isCorrupt || invoice.invoice_date === '0000-00-00' || invoice.total_amount < 0) {
-    status = 'CORRUPT';
-    confidenceScore = 15.0;
-    notes = 'Document failed integrity checks: corrupt structures, unparseable dates, or invalid arithmetic.';
-
-    if (extractedMeta.corruptFlags && extractedMeta.corruptFlags.length > 0) {
-      extractedMeta.corruptFlags.forEach(flag => {
-        discrepancies.push({
-          field_name: 'Integrity Check',
-          expected_value: 'Valid document format',
-          actual_value: flag,
-          variance_amount: 0,
-          severity: 'CRITICAL',
-          description: flag
-        });
-      });
-    }
-
-    return saveReconciliationResult(db, invoice, null, status, confidenceScore, 0, 'QA Sanity assertions applied', notes, discrepancies, actorName, actorRole);
+  } catch {
+    extractedMeta = {};
   }
 
-  // 2. PO Lookup
-  let po = null;
-  if (invoice.po_number && invoice.po_number !== 'ORPHAN-REF') {
-    po = queryOne(db, 'SELECT * FROM purchase_orders WHERE po_number = ?', [invoice.po_number]);
-    if (!po) {
-      // Fuzzy match or search by supplier
-      po = queryOne(db, 'SELECT * FROM purchase_orders WHERE supplier LIKE ? LIMIT 1', [`%${invoice.supplier}%`]);
+  // Stage 6: document integrity is checked before trusting any amount or match.
+  const corruptFlags = Array.isArray(extractedMeta.corruptFlags)
+    ? extractedMeta.corruptFlags.filter(Boolean).map(String)
+    : [];
+  const invalidInvoiceFields = [];
+  if (!invoice.invoice_number || !String(invoice.invoice_number).trim()) invalidInvoiceFields.push('missing invoice number');
+  if (!invoice.supplier || !String(invoice.supplier).trim()) invalidInvoiceFields.push('missing supplier');
+  if (!isValidDateOnly(invoice.invoice_date)) invalidInvoiceFields.push('invalid invoice date');
+
+  for (const field of ['subtotal', 'tax_amount', 'shipping', 'total_amount']) {
+    const value = finiteNumber(invoice[field]);
+    if (value === null) invalidInvoiceFields.push(`invalid ${field}`);
+  }
+  if ((finiteNumber(invoice.total_amount) ?? 0) < 0) invalidInvoiceFields.push('negative invoice total');
+
+  for (const item of invoiceItems) {
+    if (!item.item_desc || !String(item.item_desc).trim()) invalidInvoiceFields.push('invoice line missing description');
+    if (finiteNumber(item.quantity) === null || finiteNumber(item.unit_price) === null || finiteNumber(item.total_price) === null) {
+      invalidInvoiceFields.push(`invalid numeric value on invoice line "${item.item_desc || 'unknown'}"`);
     }
   }
+
+  const calculatedInvoiceTotal = money(
+    (finiteNumber(invoice.subtotal) ?? 0) +
+    (finiteNumber(invoice.tax_amount) ?? 0) +
+    (finiteNumber(invoice.shipping) ?? 0)
+  );
+  const invoiceTotal = finiteNumber(invoice.total_amount);
+  const invoiceArithmeticDifference = invoiceTotal === null ? 0 : money(invoiceTotal - calculatedInvoiceTotal);
+
+  if (extractedMeta.isCorrupt || invoice.invoice_date === '0000-00-00' || invalidInvoiceFields.length > 0 ||
+      Math.abs(invoiceArithmeticDifference) > MONEY_EPSILON) {
+    for (const flag of [...corruptFlags, ...invalidInvoiceFields]) {
+      discrepancies.push(discrepancy(
+        'Integrity Check', 'Valid document format', flag, 0, 'CRITICAL', flag
+      ));
+    }
+    if (Math.abs(invoiceArithmeticDifference) > MONEY_EPSILON) {
+      discrepancies.push(discrepancy(
+        'Invoice Arithmetic',
+        `Subtotal + tax + shipping = $${calculatedInvoiceTotal.toFixed(2)}`,
+        `Total = $${invoiceTotal?.toFixed(2) ?? invoice.total_amount}`,
+        invoiceArithmeticDifference,
+        'CRITICAL',
+        `Invoice total differs from subtotal + tax + shipping by $${invoiceArithmeticDifference.toFixed(2)}.`
+      ));
+    }
+    if (extractedMeta.isCorrupt && discrepancies.length === 0) {
+      discrepancies.push(discrepancy(
+        'Integrity Check', 'Valid document format', 'Document marked corrupt', 0, 'CRITICAL', 'Document failed extraction integrity checks.'
+      ));
+    }
+
+    return saveReconciliationResult(
+      db, invoice, null, 'CORRUPT', 15.0, 0, 'QA Sanity assertions applied',
+      'Document failed integrity checks: corrupt structures, unparseable dates, or invalid arithmetic.',
+      discrepancies, actorName, actorRole
+    );
+  }
+
+  // Also enforce line arithmetic independently of extraction, including corrected/manual invoices.
+  for (const item of invoiceItems) {
+    const quantity = finiteNumber(item.quantity);
+    const unitPrice = finiteNumber(item.unit_price);
+    const totalPrice = finiteNumber(item.total_price);
+    if (quantity === null || unitPrice === null || totalPrice === null) continue;
+    const lineDifference = money(totalPrice - money(quantity * unitPrice));
+    if (Math.abs(lineDifference) > MONEY_EPSILON) {
+      discrepancies.push(discrepancy(
+        `${item.item_desc} - Line Total`,
+        `${quantity} × $${unitPrice.toFixed(2)} = $${money(quantity * unitPrice).toFixed(2)}`,
+        `$${totalPrice.toFixed(2)}`, lineDifference, 'CRITICAL',
+        `Invoice line total differs from quantity × unit price by $${lineDifference.toFixed(2)}.`
+      ));
+    }
+  }
+
+  // Stage 1: normalized PO reference lookup. A supplier-name guess is not a valid PO match.
+  const purchaseOrders = queryAll(db, 'SELECT * FROM purchase_orders');
+  const normalizedPo = normalizePoNumber(invoice.po_number);
+  const po = purchaseOrders.find(candidate => normalizedPo && normalizePoNumber(candidate.po_number) === normalizedPo) || null;
 
   if (!po) {
-    status = 'MISMATCH';
-    confidenceScore = 30.0;
-    notes = `No matching Purchase Order found in enterprise registry for PO Ref: ${invoice.po_number || 'N/A'}.`;
-    discrepancies.push({
-      field_name: 'Purchase Order Reference',
-      expected_value: 'Active registered PO',
-      actual_value: invoice.po_number || 'Missing PO',
-      variance_amount: invoice.total_amount,
-      severity: 'CRITICAL',
-      description: `Invoice references unregistered or orphan PO number "${invoice.po_number || 'NONE'}".`
-    });
-
-    return saveReconciliationResult(db, invoice, null, status, confidenceScore, invoice.total_amount, 'PO Existence Validation', notes, discrepancies, actorName, actorRole);
+    discrepancies.push(discrepancy(
+      'Purchase Order Reference', 'Active registered PO', invoice.po_number || 'Missing PO', invoice.total_amount,
+      'CRITICAL', `Invoice references unregistered or orphan PO number "${invoice.po_number || 'NONE'}".`
+    ));
+    return saveReconciliationResult(
+      db, invoice, null, 'MISMATCH', 30.0, invoice.total_amount, 'PO Existence Validation',
+      `No matching Purchase Order found in enterprise registry for PO Ref: ${invoice.po_number || 'N/A'}.`,
+      discrepancies, actorName, actorRole
+    );
   }
 
-  // PO found: Fetch PO line items
   const poItems = queryAll(db, 'SELECT * FROM po_items WHERE po_id = ?', [po.id]);
 
-  // 3. Supplier Verification
-  const normInvSupp = invoice.supplier.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const normPoSupp = po.supplier.toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (!normInvSupp.includes(normPoSupp) && !normPoSupp.includes(normInvSupp)) {
-    discrepancies.push({
-      field_name: 'Supplier Identity',
-      expected_value: po.supplier,
-      actual_value: invoice.supplier,
-      variance_amount: 0,
-      severity: 'CRITICAL',
-      description: `Supplier name mismatch: Invoiced by "${invoice.supplier}" but PO belongs to "${po.supplier}".`
-    });
+  // Stage 2: supplier verification.
+  if (!supplierMatches(invoice.supplier, po.supplier)) {
+    discrepancies.push(discrepancy(
+      'Supplier Identity', po.supplier, invoice.supplier, 0, 'CRITICAL',
+      `Supplier name mismatch: Invoiced by "${invoice.supplier}" but PO belongs to "${po.supplier}".`
+    ));
   }
 
-  // 4. Line Items Reconciliation
-  let lineItemsMatched = 0;
-  let totalLineVariance = 0;
+  // Currency mismatches cannot be safely reconciled without an explicit FX rate.
+  if (invoice.currency && po.currency && invoice.currency.toUpperCase() !== po.currency.toUpperCase()) {
+    discrepancies.push(discrepancy(
+      'Currency', po.currency, invoice.currency, 0, 'CRITICAL',
+      `Invoice currency ${invoice.currency} does not match PO currency ${po.currency}.`
+    ));
+  }
 
+  // Stage 4: one-to-one line matching, quantity/rate checks, and contracted-item completeness.
+  const usedPoItemIds = new Set();
   for (const invItem of invoiceItems) {
-    // Find matching item in PO items
+    const invDesc = invItem.item_desc || '';
     let matchedPoItem = null;
     for (const pItem of poItems) {
-      const invDesc = invItem.item_desc.toLowerCase();
-      const poDesc = pItem.item_desc.toLowerCase();
-      const matches = strictItems
-        ? invDesc === poDesc
-        : (invDesc.includes(poDesc) || poDesc.includes(invDesc) || invDesc.slice(0, 12) === poDesc.slice(0, 12));
-      if (matches) {
+      if (usedPoItemIds.has(pItem.id)) continue;
+      if (descriptionMatches(invDesc, pItem.item_desc, strictItems)) {
         matchedPoItem = pItem;
         break;
       }
     }
 
     if (!matchedPoItem) {
-      discrepancies.push({
-        field_name: 'Line Item',
-        expected_value: 'Line item authorized on PO',
-        actual_value: invItem.item_desc,
-        variance_amount: invItem.total_price,
-        severity: 'HIGH',
-        description: `Uncontracted item "${invItem.item_desc}" ($${invItem.total_price.toFixed(2)}) not present in PO ORD-${po.po_number}.`
-      });
+      const totalPrice = finiteNumber(invItem.total_price) ?? 0;
+      discrepancies.push(discrepancy(
+        'Line Item', 'Line item authorized on PO', invDesc, totalPrice, 'HIGH',
+        `Uncontracted or unmatched item "${invDesc}" ($${totalPrice.toFixed(2)}) not present on PO ${po.po_number}.`
+      ));
       continue;
     }
 
-    lineItemsMatched++;
+    usedPoItemIds.add(matchedPoItem.id);
+    const invoiceQuantity = finiteNumber(invItem.quantity) ?? 0;
+    const invoiceUnitPrice = finiteNumber(invItem.unit_price) ?? 0;
+    const poUnitPrice = finiteNumber(matchedPoItem.unit_price) ?? 0;
+    const poQuantity = finiteNumber(matchedPoItem.quantity) ?? 0;
 
-    // Unit Price Check
-    const unitPriceDiff = invItem.unit_price - matchedPoItem.unit_price;
-    if (Math.abs(unitPriceDiff) > 0.01) {
+    const unitPriceDiff = invoiceUnitPrice - poUnitPrice;
+    if (Math.abs(unitPriceDiff) > MONEY_EPSILON) {
       const severity = unitPriceDiff > 0 ? 'CRITICAL' : 'LOW';
-      discrepancies.push({
-        field_name: `${invItem.item_desc} - Unit Price`,
-        expected_value: `$${matchedPoItem.unit_price.toFixed(2)}`,
-        actual_value: `$${invItem.unit_price.toFixed(2)}`,
-        variance_amount: Math.abs(unitPriceDiff) * invItem.quantity,
-        severity,
-        description: unitPriceDiff > 0
+      discrepancies.push(discrepancy(
+        `${invDesc} - Unit Price`, `$${poUnitPrice.toFixed(2)}`, `$${invoiceUnitPrice.toFixed(2)}`,
+        Math.abs(unitPriceDiff) * invoiceQuantity, severity,
+        unitPriceDiff > 0
           ? `Unit price inflated by $${unitPriceDiff.toFixed(2)} per unit above PO contracted rate.`
           : `Unit discount of $${Math.abs(unitPriceDiff).toFixed(2)} applied below PO rate.`
-      });
-      totalLineVariance += Math.abs(unitPriceDiff) * invItem.quantity;
+      ));
     }
 
-    // Quantity Check
-    const qtyDiff = invItem.quantity - matchedPoItem.quantity;
-    if (Math.abs(qtyDiff) > 0.001) {
+    const qtyDiff = invoiceQuantity - poQuantity;
+    const allowedQtyDiff = poQuantity * qtyTolPct / 100;
+    if (Math.abs(qtyDiff) > Math.max(QUANTITY_EPSILON, allowedQtyDiff)) {
       const severity = qtyDiff > 0 ? 'HIGH' : 'MEDIUM';
-      discrepancies.push({
-        field_name: `${invItem.item_desc} - Quantity`,
-        expected_value: `${matchedPoItem.quantity} units`,
-        actual_value: `${invItem.quantity} units`,
-        variance_amount: Math.abs(qtyDiff) * matchedPoItem.unit_price,
-        severity,
-        description: qtyDiff > 0
-          ? `Quantity overbilled: Invoiced ${invItem.quantity} units vs PO limit ${matchedPoItem.quantity} units.`
-          : `Partial shipment: Invoiced ${invItem.quantity} units of ${matchedPoItem.quantity} contracted units.`
-      });
-      totalLineVariance += Math.abs(qtyDiff) * matchedPoItem.unit_price;
+      discrepancies.push(discrepancy(
+        `${invDesc} - Quantity`, `${poQuantity} units`, `${invoiceQuantity} units`, Math.abs(qtyDiff) * poUnitPrice, severity,
+        qtyDiff > 0
+          ? `Quantity overbilled: Invoiced ${invoiceQuantity} units vs PO limit ${poQuantity} units (tolerance ${qtyTolPct}%).`
+          : `Quantity underbilled: Invoiced ${invoiceQuantity} units of ${poQuantity} contracted units (tolerance ${qtyTolPct}%).`
+      ));
     }
   }
 
-  // 5. Total Variance & Tolerance Evaluation
-  const amountDiff = invoice.total_amount - po.total_amount;
+  for (const pItem of poItems) {
+    if (usedPoItemIds.has(pItem.id)) continue;
+    const poQuantity = finiteNumber(pItem.quantity) ?? 0;
+    const poUnitPrice = finiteNumber(pItem.unit_price) ?? 0;
+    discrepancies.push(discrepancy(
+      `${pItem.item_desc} - Quantity`, `${poQuantity} units`, '0 units invoiced', Math.abs(poQuantity * poUnitPrice), 'HIGH',
+      `Contracted PO line "${pItem.item_desc}" is missing from the invoice.`
+    ));
+  }
+
+  // Stage 3: independent header arithmetic and PO amount/tax/shipping comparisons.
+  const invoiceSubtotal = finiteNumber(invoice.subtotal) ?? 0;
+  const invoiceTax = finiteNumber(invoice.tax_amount) ?? 0;
+  const invoiceShipping = finiteNumber(invoice.shipping) ?? 0;
+  const invoiceTotalAmount = finiteNumber(invoice.total_amount) ?? 0;
+  const poSubtotal = finiteNumber(po.subtotal) ?? 0;
+  const poTax = finiteNumber(po.tax_amount) ?? 0;
+  const poShipping = finiteNumber(po.shipping) ?? 0;
+  const poTotal = finiteNumber(po.total_amount) ?? 0;
+
+  addAmountCheck(discrepancies, 'Subtotal', poSubtotal, invoiceSubtotal, 'Invoice subtotal differs from PO.');
+  addAmountCheck(discrepancies, 'Tax', poTax, invoiceTax, 'Invoice tax differs from PO.');
+  addAmountCheck(discrepancies, 'Shipping', poShipping, invoiceShipping, 'Invoice shipping differs from PO.');
+
+  // Stage 5: amount tolerance evaluation against the contracted grand total.
+  const amountDiff = invoiceTotalAmount - poTotal;
   const absAmountDiff = Math.abs(amountDiff);
-  const pctAmountDiff = (absAmountDiff / (po.total_amount || 1)) * 100;
+  const pctAmountDiff = poTotal === 0
+    ? (absAmountDiff > MONEY_EPSILON ? 100 : 0)
+    : (absAmountDiff / Math.abs(poTotal)) * 100;
+  const isTotalWithinTolerance = absAmountDiff <= MONEY_EPSILON || absAmountDiff <= amountTolAbs || pctAmountDiff <= amountTolPct;
 
-  // Check Date Tolerance
-  if (invoice.invoice_date && po.order_date) {
-    const invDate = new Date(invoice.invoice_date);
-    const poDate = new Date(po.order_date);
-    const diffDays = Math.round((invDate - poDate) / (1000 * 60 * 60 * 24));
-    if (diffDays < -1) {
-      discrepancies.push({
-        field_name: 'Invoice Date Timing',
-        expected_value: `On or after ${po.order_date}`,
-        actual_value: invoice.invoice_date,
-        variance_amount: 0,
-        severity: 'MEDIUM',
-        description: `Invoice date pre-dates Purchase Order issue date by ${Math.abs(diffDays)} days.`
-      });
-    } else if (diffDays > dateTolDays) {
-      discrepancies.push({
-        field_name: 'Date Expiration',
-        expected_value: `Within ${dateTolDays} days of PO`,
-        actual_value: `${diffDays} days elapsed`,
-        variance_amount: 0,
-        severity: 'LOW',
-        description: `Invoice submitted ${diffDays} days after PO date (tolerance threshold is ${dateTolDays} days).`
-      });
-    }
+  if (absAmountDiff > MONEY_EPSILON) {
+    discrepancies.push(discrepancy(
+      'Total Amount', `$${poTotal.toFixed(2)}`, `$${invoiceTotalAmount.toFixed(2)}`, amountDiff, 'LOW',
+      `Invoice total differs from PO total by $${amountDiff.toFixed(2)}.`
+    ));
   }
 
-  // 6. Final Status Determination
-  const hasCritical = discrepancies.some(d => d.severity === 'CRITICAL');
-  const hasHigh = discrepancies.some(d => d.severity === 'HIGH');
+  // Invoice timing checks use calendar days in UTC, avoiding host-timezone shifts.
+  const invoiceDate = parseDateOnly(invoice.invoice_date);
+  const poDate = parseDateOnly(po.order_date);
+  if (invoiceDate !== null && poDate !== null) {
+    const diffDays = Math.round((invoiceDate - poDate) / 86400000);
+    if (diffDays < -1) {
+      discrepancies.push(discrepancy(
+        'Invoice Date Timing', `On or after ${po.order_date}`, invoice.invoice_date, 0, 'MEDIUM',
+        `Invoice date pre-dates Purchase Order issue date by ${Math.abs(diffDays)} days.`
+      ));
+    } else if (diffDays > dateTolDays) {
+      discrepancies.push(discrepancy(
+        'Date Expiration', `Within ${dateTolDays} days of PO`, `${diffDays} days elapsed`, 0, 'LOW',
+        `Invoice submitted ${diffDays} days after PO date (tolerance threshold is ${dateTolDays} days).`
+      ));
+    }
+  } else if (poDate === null) {
+    discrepancies.push(discrepancy('PO Date', 'Valid PO order date', po.order_date || 'Missing', 0, 'MEDIUM', 'Purchase Order has an invalid order date.'));
+  }
+
+  // Final status determination occurs after every check has run.
+  const hasCritical = discrepancies.some(item => item.severity === 'CRITICAL');
+  const hasHigh = discrepancies.some(item => item.severity === 'HIGH');
+  let status;
+  let confidenceScore;
+  let notes;
 
   if (hasCritical) {
     status = 'MISMATCH';
     confidenceScore = Math.max(20, 60 - discrepancies.length * 10);
-    notes = `Critical discrepancy detected: Unit price overbilling or unverified supplier. Requires manual finance review.`;
+    notes = 'Critical discrepancy detected. Requires manual finance review.';
   } else if (hasHigh) {
     status = 'MISMATCH';
     confidenceScore = Math.max(30, 70 - discrepancies.length * 8);
-    notes = `High-severity variance detected: Quantity overbilling or missing items exceed allowable threshold.`;
-  } else if (absAmountDiff > 0.01) {
-    // Check if within configured tolerances
-    const isWithinTol = absAmountDiff <= amountTolAbs || pctAmountDiff <= amountTolPct;
-    if (isWithinTol) {
-      status = 'PARTIAL_MATCH';
-      confidenceScore = 93.0;
-      notes = `Within acceptable tolerance: Discrepancy of $${absAmountDiff.toFixed(2)} (${pctAmountDiff.toFixed(2)}%) cleared under allowable threshold of ±$${amountTolAbs.toFixed(2)} or ±${amountTolPct}%.`;
-    } else {
-      status = 'REVIEW_REQUIRED';
-      confidenceScore = 78.0;
-      notes = `Variance of $${absAmountDiff.toFixed(2)} exceeds automated tolerance limits. Human approval required.`;
-    }
+    notes = 'High-severity variance detected. Quantity, line-item, or contracted-item checks require review.';
+  } else if (absAmountDiff > MONEY_EPSILON && !isTotalWithinTolerance) {
+    status = 'REVIEW_REQUIRED';
+    confidenceScore = 78.0;
+    notes = `Variance of $${absAmountDiff.toFixed(2)} exceeds automated tolerance limits. Human approval required.`;
   } else if (discrepancies.length === 0) {
     status = 'MATCHED';
     confidenceScore = 100.0;
-    notes = `100% matched against PO ORD-${po.po_number}. All header values, line item rates, and quantities align completely.`;
+    notes = `100% matched against PO ${po.po_number}. All header values, line item rates, quantities, and totals align completely.`;
+  } else if (absAmountDiff <= MONEY_EPSILON || isTotalWithinTolerance) {
+    status = 'PARTIAL_MATCH';
+    confidenceScore = 90.0;
+    notes = isTotalWithinTolerance && absAmountDiff > MONEY_EPSILON
+      ? `Within acceptable tolerance: Discrepancy of $${absAmountDiff.toFixed(2)} (${pctAmountDiff.toFixed(2)}%) cleared under allowable threshold of ±$${amountTolAbs.toFixed(2)} or ±${amountTolPct}%.`
+      : 'All major checks passed with minor non-critical warnings.';
   } else {
     status = 'PARTIAL_MATCH';
     confidenceScore = 90.0;
-    notes = `All major checks passed with minor non-critical warnings.`;
+    notes = 'All major checks passed with minor non-critical warnings.';
   }
 
-  const rulesApplied = `Amount Tol: ±$${amountTolAbs.toFixed(2)} / ±${amountTolPct}%, Qty Tol: ${qtyTolPct}%, Date Tol: ${dateTolDays}d`;
-
-  return saveReconciliationResult(db, invoice, po, status, confidenceScore, absAmountDiff, rulesApplied, notes, discrepancies, actorName, actorRole);
+  const rulesApplied = `Amount Tol: ±$${amountTolAbs.toFixed(2)} / ±${amountTolPct}%, Qty Tol: ${qtyTolPct}%, Date Tol: ${dateTolDays}d, Strict Items: ${strictItems}`;
+  return saveReconciliationResult(db, invoice, po, status, confidenceScore, money(absAmountDiff), rulesApplied, notes, discrepancies, actorName, actorRole);
 }
 
 function saveReconciliationResult(db, invoice, po, status, confidenceScore, discrepancyAmount, rulesApplied, notes, discrepancies, actorName, actorRole) {
-  // Check if a prior reconciliation exists for this invoice
   const existingRec = queryOne(db, 'SELECT id FROM reconciliations WHERE invoice_id = ?', [invoice.id]);
   const recId = existingRec ? existingRec.id : uuidv4();
 
   if (existingRec) {
-    // Delete old discrepancies to update
     runSql(db, 'DELETE FROM discrepancies WHERE reconciliation_id = ?', [recId]);
-    runSql(db, `UPDATE reconciliations SET po_id = ?, status = ?, confidence_score = ?, discrepancy_amount = ?, tolerance_rules_applied = ?, notes = ?, reconciliation_date = CURRENT_TIMESTAMP WHERE id = ?`, [
-      po ? po.id : null, status, confidenceScore, discrepancyAmount, rulesApplied, notes, recId
-    ]);
+    runSql(db, `
+      UPDATE reconciliations
+      SET po_id = ?, status = ?, confidence_score = ?, discrepancy_amount = ?,
+          tolerance_rules_applied = ?, notes = ?, reconciliation_date = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [po ? po.id : null, status, confidenceScore, discrepancyAmount, rulesApplied, notes, recId]);
   } else {
-    runSql(db, `INSERT INTO reconciliations (id, invoice_id, po_id, status, confidence_score, discrepancy_amount, tolerance_rules_applied, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
-      recId, invoice.id, po ? po.id : null, status, confidenceScore, discrepancyAmount, rulesApplied, notes
+    runSql(db, `
+      INSERT INTO reconciliations (id, invoice_id, po_id, status, confidence_score, discrepancy_amount, tolerance_rules_applied, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `, [recId, invoice.id, po ? po.id : null, status, confidenceScore, discrepancyAmount, rulesApplied, notes]);
+  }
+
+  for (const item of discrepancies) {
+    runSql(db, `
+      INSERT INTO discrepancies (id, reconciliation_id, field_name, expected_value, actual_value, variance_amount, severity, description)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      uuidv4(), recId, item.field_name, String(item.expected_value), String(item.actual_value),
+      finiteNumber(item.variance_amount) ?? 0, item.severity, item.description
     ]);
   }
 
-  // Save discrepancies
-  for (const disc of discrepancies) {
-    runSql(db, `INSERT INTO discrepancies (id, reconciliation_id, field_name, expected_value, actual_value, variance_amount, severity, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
-      uuidv4(), recId, disc.field_name, String(disc.expected_value), String(disc.actual_value), disc.variance_amount || 0, disc.severity, disc.description
-    ]);
-  }
-
-  // Update Invoice record status
   let invoiceStatus = 'Reconciled';
   let reviewStatus = 'Reconciled & Cleared';
-
   if (status === 'CORRUPT') {
     invoiceStatus = 'Failed';
     reviewStatus = 'Corrupt / QA Failure';
@@ -275,21 +438,19 @@ function saveReconciliationResult(db, invoice, po, status, confidenceScore, disc
     reviewStatus = 'Auto-Approved Under Tolerance';
   }
 
-  runSql(db, `UPDATE invoices SET status = ?, review_status = ? WHERE id = ?`, [invoiceStatus, reviewStatus, invoice.id]);
-
-  // Log activity
-  runSql(db, `INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
-    uuidv4(), actorName, actorRole, 'RECONCILIATION_RUN', 'INVOICE', invoice.id, `Reconciliation executed for ${invoice.invoice_number}. Result: ${status} (Confidence: ${confidenceScore}%)`
+  runSql(db, 'UPDATE invoices SET status = ?, review_status = ? WHERE id = ?', [invoiceStatus, reviewStatus, invoice.id]);
+  runSql(db, `
+    INSERT INTO activity_logs (id, user_name, user_role, action, entity_type, entity_id, details)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `, [
+    uuidv4(), actorName || 'System Engine', actorRole || 'Automated Agent', 'RECONCILIATION_RUN', 'INVOICE', invoice.id,
+    `Reconciliation executed for ${invoice.invoice_number}. Result: ${status} (Confidence: ${confidenceScore}%)`
   ]);
 
-  // Create notification if review needed or high variance
   if (status === 'MISMATCH' || status === 'CORRUPT' || status === 'REVIEW_REQUIRED') {
-    runSql(db, `INSERT INTO notifications (id, type, title, message, link) VALUES (?, ?, ?, ?, ?)`, [
-      uuidv4(),
-      status === 'CORRUPT' ? 'danger' : 'warning',
-      `Reconciliation ${status}: ${invoice.invoice_number}`,
-      `Invoice ${invoice.invoice_number} from ${invoice.supplier} flagged with ${discrepancies.length} discrepancy item(s).`,
-      `/review-queue`
+    runSql(db, 'INSERT INTO notifications (id, type, title, message, link) VALUES (?, ?, ?, ?, ?)', [
+      uuidv4(), status === 'CORRUPT' ? 'danger' : 'warning', `Reconciliation ${status}: ${invoice.invoice_number}`,
+      `Invoice ${invoice.invoice_number} from ${invoice.supplier} flagged with ${discrepancies.length} discrepancy item(s).`, '/review-queue'
     ]);
   }
 
@@ -302,10 +463,8 @@ function saveReconciliationResult(db, invoice, po, status, confidenceScore, disc
     discrepancyAmount,
     toleranceRulesApplied: rulesApplied,
     notes,
-    discrepancies
+    discrepancies,
   };
 }
 
-module.exports = {
-  runReconciliation
-};
+module.exports = { runReconciliation };

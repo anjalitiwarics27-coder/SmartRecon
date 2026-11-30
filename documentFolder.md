@@ -155,6 +155,11 @@ Branch `main`, up to date with `origin/main`, plus local changes. (This document
   UTC `toISOString()`, avoiding a day-shift in UTC+ timezones; applies to invoice date + due date)
 - `server/src/services/reconciliation.js` (removed hard-coded `ORD-` prefix before `po_number` in
   two message strings)
+- `server/src/index.js` (`require('dotenv').config({ path: <server>/.env })` added; loads
+  `server/.env` for `PORT`, `JWT_SECRET`, etc.)
+- `server/src/db/database.js` (`PRAGMA foreign_keys = ON;`; `transactionDepth` `WeakMap`;
+  `runSql` **skips `saveDb` inside a transaction**; `transaction()` supports **nested**
+  transactions + `saveDb` on commit; recent concurrency/atomicity hardening)
 - `server/uploads/.gitkeep` **deleted** (gitignored dir; `*` in `server/uploads/*`; note `.gitkeep`
   was previously force-added and `!server/uploads/.gitkeep` re-includes it in `.gitignore`, but
   the file itself was removed from disk)
@@ -398,8 +403,9 @@ Vite proxy `/api`→`http://localhost:5001` in dev. `client/node_modules` not co
 - `GET /api/health` → `{status:'ONLINE', service:'Smart Recon Enterprise API', version:'1.0.0',
   timestamp}`.
 - Route mounting (§2.1): `/api/auth` public; listed resources protected with `authenticateToken`.
-- `dotenv` available (loaded in `auth.js` context; `PORT`, `JWT_SECRET` read from env; `.env`
-  gitignored; **no required env**; defaults work out of the box).
+- `dotenv`: `require('dotenv').config({ path: path.join(__dirname, '../.env') })` loads
+  `server/.env`; `PORT`, `JWT_SECRET` read from env; `.env` gitignored; **no required env**;
+  defaults work out of the box.
 
 ### 6.2 Services
 - **`extractor.js` `extractDocument(fileBuffer, mimeType, originalName)`** — only
@@ -412,8 +418,10 @@ Vite proxy `/api`→`http://localhost:5001` in dev. `client/node_modules` not co
 ### 6.3 DB layer (`server/src/db/database.js`)
 - `initSqlJs()`, load/`saveDb`, `initSchema`, `queryAll`, `queryOne`, `runSql`, `saveDb`,
   `transaction`, `getDb`. `dbFilePath = server/smart_recon.sqlite`. Writes are synchronous;
-  `runSql` flushes whole DB to disk each call; `transaction` `BEGIN/COMMIT/ROLLBACK`. sql.js has
-  no FK enforcement by default (schema declares FKs; app does manual cascades on delete).
+  `runSql` flushes whole DB to disk each call **unless inside a `transaction()`**; `transaction`
+  `BEGIN/COMMIT/ROLLBACK`, **nested** (`transactionDepth` `WeakMap`, inner joins outer), `saveDb`
+  once on outer `COMMIT`. `PRAGMA foreign_keys = ON;`. Schema declares FKs; app also does manual
+  cascades on delete.
 - `server/src/db/seeds.js` `seedData(db)`. (§8)
 
 ### 6.4 Routes (see full table §12)
@@ -427,10 +435,12 @@ Vite proxy `/api`→`http://localhost:5001` in dev. `client/node_modules` not co
 ## 7. Database Schema & Persistence
 
 Persistence: **sql.js** in-memory SQLite + `fs.writeFileSync(smart_recon.sqlite, db.export())`
-after every mutation; `CREATE TABLE IF NOT EXISTS`; file gitignored; fresh DB auto-created +
-seeded. `saveDb` catches/logs errors. `transaction()` for multi-write atomicity. IDs are **UUID
-v4** strings; timestamps `CURRENT_TIMESTAMP`; money `REAL`. **No migrations framework**; schema
-additive. **`mysql2` was removed; not MySQL anymore** (commit message notwithstanding).
+after every mutation (and on `transaction()` commit; skipped per-statement inside a transaction);
+`CREATE TABLE IF NOT EXISTS`; file gitignored; fresh DB auto-created + seeded. `saveDb`
+catches/logs errors. `transaction()` for multi-write atomicity (nested-safe). `PRAGMA
+foreign_keys = ON;`. IDs are **UUID v4** strings; timestamps `CURRENT_TIMESTAMP`; money `REAL`.
+**No migrations framework**; schema additive. **`mysql2` was removed; not MySQL anymore** (commit
+message notwithstanding).
 
 ### Tables
 
@@ -480,7 +490,9 @@ NOT NULL; `notes`; `created_at`. (Manual review audit; invoice `reviewer_notes` 
 `entity_type` NOT NULL; `entity_id`; `details`; `ip_address` default `'127.0.0.1'`; `timestamp`
 default now. Append-only. Actions incl. `SYSTEM_INIT`, `PO_IMPORT`, `INVOICE_UPLOAD`,
 `RECONCILIATION_RUN`, `DISCREPANCY_FLAGGED`, `REVIEW_APPROVE`/`REVIEW_REJECT`/`REVIEW_RETURN`/
-`REVIEW_RE_RUN`, `SETTINGS_UPDATE`, `REGISTER`, `LOGIN`, `PASSWORD_CHANGE`, ...
+`REVIEW_RE_RUN`, `SETTINGS_UPDATE`, `USER_REGISTER`, `USER_LOGIN`, ... (note: `change-password`
+does **not** write an activity log; auth events use `USER_LOGIN` / `USER_REGISTER`, not
+`LOGIN`/`REGISTER`/`PASSWORD_CHANGE`)
 
 **`notifications`**: `id` PK; `type` NOT NULL (`warning`/`danger`/`success`/`info`); `title`
 NOT NULL; `message` NOT NULL; `link`; `is_read` INTEGER default 0; `created_at`.
@@ -741,16 +753,22 @@ not found; `500` error `{error}`. Frontend `api.ts` mirrors these.
   timestamp}`. Public.
 
 ### Auth (`/api/auth`)
-- `POST /api/auth/login` `{email,password}` → `{token, user}` (bcrypt verify; `LOGIN` activity;
-  `401`). 
-- `POST /api/auth/register` `{name,email,password,role?,organization?}` → `{token, user}`;
-  unique email; `REGISTER`. 
-- `GET /api/auth/me` (JWT) → `{user}`. 
-- `POST /api/auth/change-password` (JWT) `{currentPassword,newPassword}` → verify + update;
-  `PASSWORD_CHANGE`. 
-- `POST /api/auth/forgot-password` `{email}` → non-committal message (no email sent).
-JWT payload `{id,email,role,name}`; secret `JWT_SECRET || 'smart-recon-enterprise-secret-key-2026'`;
-expiry `7d`. `authenticateToken` reads `Authorization: Bearer`, else `req.query.token`, `401/403`.
+- `POST /api/auth/login` `{email,password}` → `{token, user}` (bcrypt verify; **`USER_LOGIN`**
+  activity; `401`; `400` missing). `user` = `{id,name,email,role,organization}`.
+- `POST /api/auth/register` `{name,email,password,role?,organization?}` → `201` `{token, user}`;
+  email lowercased/trimmed; unique email **`409`**; **password min length 6**; `role` default
+  `Finance Reviewer`; `organization` default `Enterprise Finance Operations`; **`USER_REGISTER`**
+  activity; `400`.
+- `GET /api/auth/me` (JWT) → `{user}`; `404`.
+- `POST /api/auth/change-password` (JWT) `{currentPassword,newPassword}` → verify + bcrypt update;
+  `{message}`; `400`; **no activity log**.
+- `POST /api/auth/forgot-password` `{email}` → **public**; generic anti-enumeration `message` +
+  **`devResetToken`** `'RECON-RESET-XXXXXX'` random; **no email sent; no reset endpoint**; mock/
+  development.
+JWT payload **`{id,email,name,role,organization}`**; secret `JWT_SECRET ||
+'smart-recon-enterprise-secret-key-2026'`; **expiry `24h`**. `authenticateToken` reads
+`Authorization: Bearer`, else **`req.query.token`**, else **`req.body.token`**; `401` missing /
+`403` invalid.
 
 ### Invoices (`/api/invoices`, JWT)
 - `GET /api/invoices?status&search&limit=50&offset=0` → `{invoices, total}` (+recon fields).
@@ -817,10 +835,11 @@ expiry `7d`. `authenticateToken` reads `Authorization: Bearer`, else `req.query.
 
 ## 13. Authentication, Roles & Security
 
-- **JWT** `jsonwebtoken`, HS256, `Bearer`, `7d`, payload `{id,email,role,name}`. Secret `JWT_SECRET`
-  env or **default `'smart-recon-enterprise-secret-key-2026'`** — **production must set a strong
-  `JWT_SECRET`**. `authenticateToken` middleware; `401`/`403`. `GET /me`, `change-password` check
-  token. Query `?token=` supported for exports. `dotenv`.
+- **JWT** `jsonwebtoken`, HS256, `Bearer`, **`24h`**, payload `{id,email,name,role,organization}`.
+  Secret `JWT_SECRET` env or **default `'smart-recon-enterprise-secret-key-2026'`** —
+  **production must set a strong `JWT_SECRET`**. `authenticateToken` middleware; `401`/`403`.
+  `GET /me`, `change-password` check token. Token via `Authorization`, `?token=`, or body `token`
+  (exports use `?token=`). `dotenv` (`server/.env`).
 - **Passwords**: `bcryptjs` salt 10; never returned; `password_hash`.
 - **Roles**: `Admin`, `Finance Reviewer`, `Auditor` (+ seeded). Roles are stored/returned and used
   in audit, but **most endpoints are not role-restricted** server-side; frontend "Auditor read-only"
@@ -830,15 +849,17 @@ expiry `7d`. `authenticateToken` reads `Authorization: Bearer`, else `req.query.
 - **Audit**: append-only `activity_logs` (+IP); `reviews`; invoice `reviewer_*`. Activity feed.
 - **No OCR**, no scanned-PDF support; no external calls; DB local; no secrets in repo; `.env`
   gitignored; default JWT secret is a known dev value.
-- `forgot-password` is a stub (no email).
+- `forgot-password` is **mock/development**: generic message + random `devResetToken`; no email;
+  no reset endpoint.
 - Nested `Smart-recon/` repo has its own remote; separate.
 
 ---
 
 ## 14. Configuration & Environment Variables
 
-`dotenv`; `.env` / `.env.local` gitignored; **no `.env.example` committed**; everything has
-defaults so it runs with zero config.
+`dotenv` (`server/.env` loaded via `require('dotenv').config({path:...})` in `server/src/index.js`);
+`.env` / `.env.local` gitignored; **no `.env.example` committed**; everything has defaults so it
+runs with zero config.
 
 - **`PORT`** — backend port; default `5001`. (`server/src/index.js`)
 - **`JWT_SECRET`** — JWT signing secret; default `smart-recon-enterprise-secret-key-2026`.
@@ -968,12 +989,13 @@ Uses temp DB / real server code paths. (No client tests; no coverage tool.)
 - **`require_approval_mismatch` not enforced**; **roles not enforced** server-side; **Auditor
   read-only is UI-only**; **role-switch UI-only**; `reviewer_id` set on review but not used for
   permissions.
-- **`forgot-password` stub**; no email; no rate limiting; **default JWT secret**; CORS `*`;
-  `/uploads` public.
+- **`forgot-password` mock** (`devResetToken`, no email/reset); no rate limiting; **default JWT
+  secret**; CORS `*`; `/uploads` public.
 - **`mysql2` removed in working tree; uses sql.js/SQLite**; commit `c68fc5b` message says
   "migrate server to mysql2" but tree shows sql.js (likely mid-change/revert). **`dotenv`
   loaded**; no DB env. `server/smart_recon.sqlite` gitignored; `saveDb` whole-file rewrite;
-  `transaction()` not used everywhere; no FK pragma. `deleted server/uploads/.gitkeep` in working
+  `transaction()` not used everywhere; `PRAGMA foreign_keys = ON;` + nested transactions +
+deferred `saveDb` (recent hardening). `deleted server/uploads/.gitkeep` in working
   tree; `.gitignore` `!server/uploads/.gitkeep`.
 - **Purchase-order import**: hard-coded **18% tax**; **50 shipping** added only on create + total;
   asymmetry create vs update; no separate manual PO create endpoint; `raw:true` XLSX recent fix;

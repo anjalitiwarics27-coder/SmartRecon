@@ -1,19 +1,21 @@
 const XLSX = require('xlsx');
 
 function parseSpreadsheet(fileBuffer, originalName) {
-  const workbook = XLSX.read(fileBuffer, { type: 'buffer' });
+  // raw: true keeps source values intact — ISO date strings like "2026-10-14"
+  // are NOT converted to Excel serial numbers (which would corrupt order_date).
+  const workbook = XLSX.read(fileBuffer, { type: 'buffer', raw: true });
   const sheetName = workbook.SheetNames[0];
   const worksheet = workbook.Sheets[sheetName];
 
   // Raw array of rows
-  const rawRows = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
+  const rawRows = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: true });
   if (rawRows.length === 0) {
     throw new Error('Spreadsheet appears to be empty.');
   }
 
   // Header row is row 0
   const headers = rawRows[0].map(h => String(h || '').trim()).filter(Boolean);
-  const rows = XLSX.utils.sheet_to_json(worksheet);
+  const rows = XLSX.utils.sheet_to_json(worksheet, { raw: true });
 
   // Auto-detect standard column mappings
   const detectedMapping = {

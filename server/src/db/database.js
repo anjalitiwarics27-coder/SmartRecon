@@ -4,6 +4,7 @@ const initSqlJs = require('sql.js');
 
 const dbFilePath = path.join(__dirname, '../../smart_recon.sqlite');
 let dbInstance = null;
+const transactionDepth = new WeakMap();
 
 async function getDb() {
   if (dbInstance) return dbInstance;
@@ -17,6 +18,7 @@ async function getDb() {
     dbInstance = new SQL.Database();
   }
 
+  dbInstance.run('PRAGMA foreign_keys = ON;');
   initSchema(dbInstance);
   saveDb(dbInstance);
   return dbInstance;
@@ -188,7 +190,7 @@ function queryOne(db, sql, params = []) {
 
 function runSql(db, sql, params = []) {
   db.run(sql, params);
-  saveDb(db);
+  if (!transactionDepth.get(db)) saveDb(db);
 }
 
 /**
@@ -196,12 +198,28 @@ function runSql(db, sql, params = []) {
  * ROLLBACK on error. Provides ACID semantics for multi-statement writes.
  */
 function transaction(db, fn) {
+  const depth = transactionDepth.get(db) || 0;
+
+  // SQLite has no nested transactions; nested callers join the outer transaction.
+  if (depth > 0) {
+    transactionDepth.set(db, depth + 1);
+    try {
+      return fn();
+    } finally {
+      transactionDepth.set(db, depth);
+    }
+  }
+
   db.run('BEGIN');
+  transactionDepth.set(db, 1);
   try {
     const result = fn();
     db.run('COMMIT');
+    transactionDepth.set(db, 0);
+    saveDb(db);
     return result;
   } catch (err) {
+    transactionDepth.set(db, 0);
     try { db.run('ROLLBACK'); } catch (rbErr) { console.error('Rollback failed:', rbErr); }
     throw err;
   }

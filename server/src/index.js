@@ -2,6 +2,9 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+
+// Load server/.env (PORT, JWT_SECRET, etc.) if present
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const { getDb } = require('./db/database');
 const { seedData } = require('./db/seeds');
 
